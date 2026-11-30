@@ -170,16 +170,7 @@ private struct ProviderLimits: View {
             }
 
             if let snapshot {
-                // Rings spread so the first starts at the leading edge and the last ends at the trailing one; a group
-                // with a single window (Antigravity's Argon) starts at the leading edge too. Keyed by account, group
-                // and window so switching accounts or groups fades in and sweeps cleanly.
-                HStack(spacing: 0) {
-                    ForEach(Array(shownWindows(snapshot, group: group).enumerated()), id: \.element.id) { index, window in
-                        if index > 0 { Spacer(minLength: 12) }
-                        LimitRing(window: window, now: now, delay: 0.05 + 0.08 * Double(index))
-                            .id("\(active.id)/\(window.id)")
-                    }
-                }
+                LimitRingsRow(windows: shownWindows(snapshot, group: group), accountID: active.id, now: now)
             } else if store.signingInAccountIDs.contains(active.id) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -467,6 +458,34 @@ private struct GroupPicker: View {
     }
 }
 
+/// A provider's limit rings laid out across the panel width. Two-window rows share fixed columns across every
+/// provider so the second ring aligns vertically and hidden hover text never steals space from its neighbor; a
+/// single-window group (Antigravity's Argon) starts at the leading edge and uses the full row.
+struct LimitRingsRow: View {
+    let windows: [UsageWindow]
+    let accountID: String
+    let now: Date
+
+    /// Fixed split inside the 328pt row (66pt rings + 8pt label gap + 10pt between columns) so the session window
+    /// gets 79pt of text and the wider weekly/monthly window gets 91pt (fitting "week ▲ near limit" on one line).
+    static let columnGap: CGFloat = 10
+    static let leadingColumnWidth: CGFloat = 153
+
+    var body: some View {
+        HStack(spacing: Self.columnGap) {
+            ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                // Keyed by account, group and window so switching accounts or groups fades in and sweeps cleanly.
+                LimitRing(window: window, now: now, delay: 0.05 + 0.08 * Double(index))
+                    .frame(width: windows.count == 2 && index == 0 ? Self.leadingColumnWidth : nil,
+                           alignment: .leading)
+                    .frame(maxWidth: windows.count == 2 && index == 0 ? nil : .infinity,
+                           alignment: .leading)
+                    .id("\(accountID)/\(window.id)")
+            }
+        }
+    }
+}
+
 /// Session or weekly window as a ring, anchored in its raw usage band and warming along its leading tip into the
 /// pace band when usage runs hot. A fainter arc ahead of the fill shows where the window ends at the current pace;
 /// hovering swaps the text to that projection and deepens the tip warmth.
@@ -504,7 +523,7 @@ private struct LimitRing: View {
         }
         let showsPace = hovering && pace != nil
         let warmth: Double = showsPace ? 1 : 0
-        HStack(spacing: 11) {
+        HStack(spacing: 8) {
             ZStack {
                 KeyframeAnimator(initialValue: 1.0, trigger: paceDraws) { drawn in
                     let currentFill = swept ? window.fraction : 0
@@ -536,16 +555,17 @@ private struct LimitRing: View {
                 .foregroundStyle(usage == .critical ? AnyShapeStyle(Theme.critical) : AnyShapeStyle(.primary))
             }
             .padding(3)
-            .frame(width: 68, height: 68)
+            .frame(width: 66, height: 66)
 
-            // Both texts always take their space, so the column keeps the wider one's width and the ring, spaced
-            // from its neighbor by a Spacer, stays put when hovering swaps them.
+            // Both texts share the column's fixed width so hover swaps cleanly without shifting the ring or
+            // letting hidden pace copy widen one ring into its neighbor.
             ZStack(alignment: .leading) {
                 resetText(nearLimit: usage == .critical, shown: !showsPace)
                 if let pace {
                     paceText(pace, shown: showsPace)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .monospacedDigit()
         .accessibilityElement(children: .ignore)
@@ -558,9 +578,17 @@ private struct LimitRing: View {
     private func resetText(nearLimit: Bool, shown: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Text(window.shortLabel).foregroundStyle(.secondary)
+                Text(window.shortLabel)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
                 if nearLimit {
-                    Text("▲ near limit").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.critical)
+                    ViewThatFits(in: .horizontal) {
+                        Text("▲ near limit")
+                        Text("▲ limit")
+                        Text("▲")
+                    }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Theme.critical)
                 }
             }
             .font(.system(size: 12))
@@ -576,19 +604,19 @@ private struct LimitRing: View {
                 }
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
-                .lineLimit(1)
                 .help(Format.clock(reset, now: now))
                 .swapLine(2, shown: shown)
             }
         }
+        .lineLimit(1)
     }
 
     /// On hover: when the window hits its limit at this pace, or where it ends by the reset.
     private func paceText(_ pace: Pace, shown: Bool) -> some View {
         // `compact` stands in for `small` when the column is too narrow for it, as the reset tag does.
         let (title, big, small, compact): (String, String, String, String) = switch pace {
-        case .early: ("at this pace", "—", "too early to tell", "too early to tell")
-        case .onPace(let projected): ("at this pace", "~\(Format.percent(projected * 100))", "when it resets", "when it resets")
+        case .early: ("at this pace", "—", "too early to tell", "too early")
+        case .onPace(let projected): ("at this pace", "~\(Format.percent(projected * 100))", "when it resets", "by reset")
         case .runsOut(let emptyAt, _):
             (emptyAt > now ? "runs out in" : "runs out", Format.until(emptyAt, now: now), Format.hour(emptyAt, now: now),
              emptyAt.formatted(.dateTime.month(.abbreviated).day()))

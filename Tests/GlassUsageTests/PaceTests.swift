@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import GlassUsage
 
@@ -105,6 +107,54 @@ import Testing
                 #expect(prev.location <= next.location, "stops must be monotonic for fraction \(fraction)")
                 #expect(prev.location >= 0 && next.location <= 1)
             }
+        }
+    }
+
+    @MainActor @Test func compactClockDropsDayPrefixWhenNarrow() {
+        let sameDay = Self.date(17, 22, 59)
+        let fullToday = Format.clock(sameDay, now: now, compact: false, calendar: Self.calendar)
+        let compactToday = Format.clock(sameDay, now: now, compact: true, calendar: Self.calendar)
+        #expect(fullToday.hasPrefix("Today "))
+        #expect(!compactToday.hasPrefix("Today "))
+        #expect(compactToday.count < fullToday.count)
+
+        let tomorrow = Self.date(18, 22, 59)
+        let fullTomorrow = Format.clock(tomorrow, now: now, compact: false, calendar: Self.calendar)
+        let compactTomorrow = Format.clock(tomorrow, now: now, compact: true, calendar: Self.calendar)
+        #expect(fullTomorrow.hasPrefix("Tomorrow "))
+        #expect(!compactTomorrow.hasPrefix("Tomorrow "))
+        #expect(compactTomorrow.count < fullTomorrow.count)
+    }
+
+    @MainActor @Test func limitRingsRowNeverWrapsNearLimitBadge() {
+        _ = NSApplication.shared
+        let innerWidth = UsagePanelView.width - 32
+        let month: TimeInterval = 30 * 86_400
+
+        // Reproduces the exact Codex layout bug: 5h at 0% with an active reset (pace == .early) beside a critical week.
+        let cases: [[UsageWindow]] = [
+            [
+                window(0, resets: Self.date(17, 14, 40), duration: Self.session),
+                window(93, resets: Self.date(20, 2, 41), duration: Self.week),
+            ],
+            [
+                window(100, resets: Self.date(17, 14, 40), duration: Self.session),
+                window(100, resets: Self.date(18, 22, 59), duration: Self.week),
+            ],
+            [
+                window(100, resets: Self.date(17, 14, 40), duration: Self.session),
+                UsageWindow(key: "monthly", title: "Monthly", percent: 100, resetsAt: Self.date(29, 22, 59), duration: month),
+            ],
+        ]
+
+        for windows in cases {
+            let row = LimitRingsRow(windows: windows, accountID: "test", now: now)
+                .frame(width: innerWidth)
+                .fixedSize(horizontal: false, vertical: true)
+            let size = NSHostingView(rootView: row).fittingSize
+            #expect(size.width <= innerWidth + 0.5)
+            // Unwrapped 3-line labels fit inside the 66pt ring; wrapping "▲ near limit" pushes height above 66pt.
+            #expect(size.height <= 66.5, "label wrapped past single-line ring height (\(size.height)pt)")
         }
     }
 }

@@ -54,10 +54,10 @@ enum Format {
     }
 
     /// Reset time: "Today 2:00 AM", "Tomorrow 2:00 AM", "Fri 2:00 PM", "Nov 29 2:00 PM".
-    /// `compact` trades words for width where a tag can't fit: "Tue 2:00 AM" for tomorrow, "Nov 29" past a week.
+    /// `compact` trades words for width where a tag can't fit: "2:00 AM" for today, "Tue 2:00 AM" for tomorrow, "Nov 29" past a week.
     static func clock(_ date: Date, now: Date, compact: Bool = false, calendar: Calendar = .current) -> String {
         let time = date.formatted(date: .omitted, time: .shortened)
-        if calendar.isDate(date, inSameDayAs: now) { return "Today \(time)" }
+        if calendar.isDate(date, inSameDayAs: now) { return compact ? time : "Today \(time)" }
         if !compact, let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
             return "Tomorrow \(time)"
         }
