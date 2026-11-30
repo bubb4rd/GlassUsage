@@ -8,6 +8,7 @@ struct SettingsView: View {
     let updater: Updater
     /// macOS isn't showing the menu bar item, which the ring editor warns about.
     let menuBarHidden: Bool
+    @Binding var isModalOpen: Bool
     let onBack: () -> Void
     let onQuit: () -> Void
 
@@ -15,6 +16,12 @@ struct SettingsView: View {
     @State private var showingPrivacy = false
     /// The ring, or with several icons the icon, the menu bar editor is changing; nil while it's closed.
     @State var ringSelection: RingSelection?
+    @State var addingAccount = false
+    @State var addProvider: ProviderID = .claude
+    @State var newAccountLabel = ""
+    @State var renamingAccountID: String?
+    @State var renameDraft = ""
+    @State var discoveredProfiles: [ProfileDiscovery.Candidate] = []
 
     var body: some View {
         @Bindable var settings = store.settings
@@ -26,6 +33,8 @@ struct SettingsView: View {
                 section("Limits") {
                     FlowLayout { ForEach(ProviderID.allCases) { trackChip($0) } }
                         .padding(8)
+                    divider
+                    accountsBlock
                     divider
                     row("Limit alerts") { alertsControl }
                         .help("Notify when a tracked limit reaches this level, and again when it resets")
@@ -151,7 +160,7 @@ struct SettingsView: View {
 
     private var privacyNotes: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("**Limits.** Reads Claude Code's Keychain login and Codex's auth.json, and asks the Antigravity and Muse Code CLIs (`agy -p /usage`, `muse usage`). Tokens are only read, never refreshed or stored.")
+            Text("**Limits.** Reads Claude Code's Keychain login and Codex's auth.json, and asks the Antigravity and Muse Code CLIs (`agy -p /usage`, `muse usage`). Additional accounts read their linked CLI profile folders or sign in through the provider's own CLI into an isolated local profile.")
             Text("**Spend.** Token spend comes from Claude Code, Codex CLI, Antigravity, Muse Code and omp logs on this Mac, priced with LiteLLM's public list.")
             Text("**Project folders.** Reads each project folder's app icon, logo or favicon, and its `.git` to find the repository a subfolder or worktree belongs to. Folders in Documents, Desktop, Downloads, cloud storage and external drives are only read once you turn that on, in Settings or under the Projects list.")
         }
@@ -275,11 +284,14 @@ struct SettingsView: View {
 
     // MARK: Chips
 
-    /// Turns a provider's limits on or off; a tracked provider without a reading says why.
+    /// Turns a provider's limits on or off; a tracked provider without any connected account says why.
     private func trackChip(_ provider: ProviderID) -> some View {
         let settings = store.settings
         let on = settings.isEnabled(provider)
-        let error = on && store.state(for: provider).snapshot == nil ? store.state(for: provider).error : nil
+        let accounts = settings.accounts(for: provider)
+        let states = accounts.map { store.state(forAccount: $0.id) }
+        let anyConnected = states.contains { $0.snapshot != nil }
+        let error = on && !anyConnected ? states.compactMap(\.error).first : nil
         return Button {
             settings.setEnabled(provider, !on)
             if !on { Task { await store.refresh() } }
@@ -287,6 +299,9 @@ struct SettingsView: View {
             HStack(spacing: 5) {
                 ProviderLogo(provider: provider, size: 12).opacity(on ? 1 : 0.45)
                 Text(provider.displayName)
+                if accounts.count > 1 {
+                    Text("×\(accounts.count)").foregroundStyle(.tertiary)
+                }
                 if let error {
                     Text("· \(error.isNotConnected ? "not signed in" : "unreachable")").foregroundStyle(Theme.warning)
                 }

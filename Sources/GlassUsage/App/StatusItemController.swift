@@ -170,7 +170,8 @@ final class StatusItemController: NSObject {
     private func checkPointer() {
         guard panel.isPresented else { return stopLeaveWatch() }
         // A held button is a drag (or a click) in progress; closing mid-drag would drop it.
-        if pointerIsNearPanel() || NSEvent.pressedMouseButtons != 0 {
+        // While a folder picker sheet/panel is open, keep GlassPanel alive underneath.
+        if panelModel.isModalOpen || pointerIsNearPanel() || NSEvent.pressedMouseButtons != 0 {
             pointerHasBeenNear = true
             pointerLeftAt = nil
         } else if !pointerHasBeenNear {
@@ -225,7 +226,10 @@ final class StatusItemController: NSObject {
         startLeaveWatch()
         removeMonitors()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hidePanel() }
+            MainActor.assumeIsolated {
+                guard let self, !self.panelModel.isModalOpen else { return }
+                self.hidePanel()
+            }
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
             guard let self else { return event }
@@ -233,8 +237,9 @@ final class StatusItemController: NSObject {
                 self.openedByHover = false
                 self.panel.makeKey()
             }
-            guard event.type == .keyDown else { return event }
-            if event.keyCode == 53 { // Escape: leave Settings first, then close.
+            guard event.type == .keyDown, !self.panelModel.isModalOpen else { return event }
+            if event.keyCode == 53 { // Escape: leave TextField first, then Settings, then close.
+                if self.panel.firstResponder is NSTextView { return event }
                 if self.panelModel.showingSettings { self.panelModel.showingSettings = false } else { self.hidePanel() }
                 return nil
             }
@@ -288,6 +293,8 @@ final class PanelModel {
     var breakdown: SpendBreakdown = .models
     /// macOS isn't showing the menu bar item: the menu bar is too full beside the notch.
     var menuBarItemHidden = false
+    /// True while Settings is presenting an `NSOpenPanel` so the panel doesn't auto-dismiss behind it.
+    var isModalOpen = false
 }
 
 private final class HoverTracker: NSResponder {

@@ -64,7 +64,7 @@ extension SettingsView {
     private func ringTiles(tracked: [ProviderID]) -> some View {
         let settings = store.settings
         let layout = settings.menuBarLayout
-        let presets = layout.presets(tracked: tracked)
+        let presets = layout.presets(tracked: tracked, accounts: settings.accountsByProvider)
         func isPreset(_ candidate: MenuBarLayout) -> Bool { presets.contains { $0.layout == candidate } }
         let custom = isPreset(layout) ? settings.customMenuBarLayout.flatMap { isPreset($0) ? nil : $0 } : layout
         let tiles: [(label: String, layout: MenuBarLayout)] =
@@ -131,11 +131,13 @@ extension SettingsView {
                 let icon = layout.icons[0]
                 ForEach([RingSlot.outer, .inner].filter { icon[$0] != nil }, id: \.self) { slot in
                     let source = icon[slot]!
+                    let accountTag = ringAccountTag(source)
+                    let chipLabel = accountTag.map { "\($0) · \(source.window.label)" } ?? source.window.label
                     RingButton(glyph: StatusIcon.glyph(outer: .init(fraction: 0.68, dimmed: slot != .outer),
                                                        inner: icon.inner.map { _ in .init(fraction: 0.42, dimmed: slot != .inner) }),
-                               providers: [source.provider], tracked: tracked, label: source.window.label,
+                               providers: [source.provider], tracked: tracked, label: chipLabel,
                                selected: slot == selected?.slot,
-                               help: "\(slot == .outer ? "Outer" : "Inner") ring: \(source.provider.displayName) \(source.window.label.lowercased())",
+                               help: "\(slot == .outer ? "Outer" : "Inner") ring: \(ringTargetName(source)) \(source.window.label.lowercased())",
                                onSelect: { select(selected?.slot == slot ? nil : RingSelection(icon: 0, slot: slot)) },
                                onRemove: icon.inner == nil ? nil : {
                                    editIcon(0) { $0.removeRing(slot) }
@@ -146,10 +148,11 @@ extension SettingsView {
                 ForEach(layout.icons.indices, id: \.self) { index in
                     let icon = layout.icons[index]
                     let providers = icon.providers
+                    let accountTag = ringAccountTag(icon.outer)
                     RingButton(glyph: StatusIcon.glyph(outer: .init(fraction: 0.68),
                                                        inner: icon.inner.map { _ in .init(fraction: 0.42) }),
-                               providers: providers, tracked: tracked, label: nil, selected: index == selected?.icon,
-                               help: "Icon \(index + 1): \(providers.map(\.displayName).joined(separator: " and "))",
+                               providers: providers, tracked: tracked, label: accountTag, selected: index == selected?.icon,
+                               help: "Icon \(index + 1): \(icon.rings.map(ringTargetName).unique().joined(separator: " and "))",
                                onSelect: { select(selected?.icon == index ? nil : RingSelection(icon: index)) },
                                onRemove: {
                                    settings.editMenuBarLayout { $0.removeIcon(at: index) }
@@ -161,7 +164,7 @@ extension SettingsView {
                 let addsRing = layout.icons.count == 1 && layout.icons[0].inner == nil
                 Button {
                     var added: Int?
-                    settings.editMenuBarLayout { added = $0.add(tracked: tracked) }
+                    settings.editMenuBarLayout { added = $0.add(tracked: tracked, accounts: settings.accountsByProvider) }
                     if let added { select(RingSelection(icon: added, slot: addsRing ? .inner : .outer)) }
                 } label: {
                     Image(systemName: "plus")
@@ -180,15 +183,29 @@ extension SettingsView {
         .padding(8)
     }
 
+    private func ringAccountTag(_ source: RingSource) -> String? {
+        let accounts = store.settings.accounts(for: source.provider)
+        guard accounts.count > 1, let id = source.accountID,
+              let account = accounts.first(where: { $0.id == id }) else { return nil }
+        return account.displayLabel
+    }
+
+    private func ringTargetName(_ source: RingSource) -> String {
+        if let tag = ringAccountTag(source) { return "\(source.provider.displayName) (\(tag))" }
+        return source.provider.displayName
+    }
+
     // MARK: Picked ring
 
-    /// The picked ring's (or icon's) provider, window, model group and percentage.
+    /// The picked ring's (or icon's) provider, account, window, model group and percentage.
     @ViewBuilder
     private func ringInspector(tracked: [ProviderID], icon index: Int, slot: RingSlot?) -> some View {
         let layout = store.settings.menuBarLayout
         let icon = layout.icons[index]
         let source = slot.flatMap { icon[$0] } ?? icon.outer
-        let groups = store.state(for: source.provider).snapshot?.groups ?? []
+        let providerAccounts = store.settings.accounts(for: source.provider)
+        let resolvedState = source.accountID.map { store.state(forAccount: $0) } ?? store.state(for: source.provider)
+        let groups = resolvedState.snapshot?.groups ?? []
 
         divider
         row("Provider") {
@@ -210,6 +227,20 @@ extension SettingsView {
                     .accessibilityLabel(provider.displayName)
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
+            }
+        }
+        if providerAccounts.count > 1 {
+            divider
+            row("Account") {
+                let options: [(value: String?, label: String)] =
+                    [(nil, "Closest to limit")] + providerAccounts.map { ($0.id, $0.displayLabel) }
+                menuPicker(options, selection: Binding(
+                    get: { source.accountID.flatMap { id in providerAccounts.contains { $0.id == id } ? id : nil } },
+                    set: { accountID in
+                        editIcon(index) { icon in
+                            if let slot { icon.setAccount(accountID, slot: slot) } else { icon.setAccount(accountID) }
+                        }
+                    }), help: "The \(source.provider.displayName) account this ring reads")
             }
         }
         divider
@@ -245,18 +276,27 @@ extension SettingsView {
         }
     }
 
-    /// With one ring, on or off. With two, each ring named by its provider when they differ, else by its window.
+    /// With one ring, on or off. With two, each ring named by its provider, account, or window.
     private func percentOptions(_ icon: MenuBarIcon) -> [(value: IconPercent, label: String)] {
         guard let inner = icon.inner else { return [(.off, "Off"), (.highest, "On")] }
         let outer = icon.outer
         let names: (String, String) = if outer.provider != inner.provider {
             (outer.provider.displayName, inner.provider.displayName)
+        } else if store.settings.accounts(for: outer.provider).count > 1 && outer.accountID != inner.accountID {
+            (ringAccountTag(outer) ?? "Closest", ringAccountTag(inner) ?? "Closest")
         } else if outer.window != inner.window {
             (outer.window.label, inner.window.label)
         } else {
             ("Outer", "Inner")
         }
         return [(.off, "Off"), (.highest, "Highest"), (.outer, names.0), (.inner, names.1), (.both, "Both")]
+    }
+}
+
+private extension Array where Element: Hashable {
+    func unique() -> [Element] {
+        var seen = Set<Element>()
+        return filter { seen.insert($0).inserted }
     }
 }
 

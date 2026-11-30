@@ -17,6 +17,7 @@ struct UsagePanelView: View {
             Group {
                 if model.showingSettings {
                     SettingsView(store: store, updater: updater, menuBarHidden: model.menuBarItemHidden,
+                                 isModalOpen: $model.isModalOpen,
                                  onBack: { model.showingSettings = false }, onQuit: onQuit)
                 } else {
                     main(now: context.date)
@@ -48,9 +49,14 @@ struct UsagePanelView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 if let first = providers.first {
-                    ProviderTitle(provider: first, state: store.state(for: first), now: now)
+                    let accounts = settings.accounts(for: first)
+                    let active = settings.activeAccount(for: first)
+                    ProviderTitle(provider: first,
+                                  accountLabel: accounts.count > 1 ? active.displayLabel : nil,
+                                  accountDetail: accounts.count > 1 ? active.sourceSummary : nil,
+                                  state: store.state(forAccount: active.id), now: now)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 // Only once the reading is as old as the menu bar glyph's dimming; the spinning button covers refreshes.
                 if !store.isRefreshing, store.lastRefresh.map({ now.timeIntervalSince($0) > StatusIcon.staleAfter }) ?? true {
                     Text(Format.ago(store.lastRefresh, now: now))
@@ -116,7 +122,7 @@ struct LimitsSection: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
                 // The first provider's title sits in the panel header.
-                ProviderLimits(provider: provider, state: store.state(for: provider), now: now, showsTitle: index > 0,
+                ProviderLimits(store: store, provider: provider, now: now, showsTitle: index > 0,
                                preferredGroup: store.settings.panelGroup(for: provider))
                     .reveal(after: Motion.step * Double(index + 1))
             }
@@ -125,8 +131,8 @@ struct LimitsSection: View {
 }
 
 private struct ProviderLimits: View {
+    let store: UsageStore
     let provider: ProviderID
-    let state: ProviderState
     let now: Date
     let showsTitle: Bool
     /// The model group chosen in Settings; nil follows the group closest to its limit.
@@ -136,12 +142,22 @@ private struct ProviderLimits: View {
     @State private var pickedGroup: String?
 
     var body: some View {
+        let accounts = store.settings.accounts(for: provider)
+        let active = store.settings.activeAccount(for: provider)
+        let otherAccounts = accounts.filter { $0.id != active.id }
+        let state = store.state(forAccount: active.id)
         let snapshot = state.snapshot?.current(at: now)
         let group = snapshot?.shownGroup(preferring: pickedGroup ?? preferredGroup)
+
         VStack(alignment: .leading, spacing: 0) {
             if showsTitle || group != nil {
                 HStack(spacing: 7) {
-                    if showsTitle { ProviderTitle(provider: provider, state: state, now: now) }
+                    if showsTitle {
+                        ProviderTitle(provider: provider,
+                                      accountLabel: accounts.count > 1 ? active.displayLabel : nil,
+                                      accountDetail: accounts.count > 1 ? active.sourceSummary : nil,
+                                      state: state, now: now)
+                    }
                     if let snapshot, let group {
                         // Labels and rings fade over together, at the picker's own pace.
                         GroupPicker(groups: snapshot.groups, selected: group) { picked in
@@ -155,28 +171,59 @@ private struct ProviderLimits: View {
 
             if let snapshot {
                 // Rings spread so the first starts at the leading edge and the last ends at the trailing one; a group
-                // with a single window (Antigravity's Argon) starts at the leading edge too. Keyed by group and window,
-                // so another group's rings fade in and sweep from empty rather than sliding over from this group's.
+                // with a single window (Antigravity's Argon) starts at the leading edge too. Keyed by account, group
+                // and window so switching accounts or groups fades in and sweeps cleanly.
                 HStack(spacing: 0) {
                     ForEach(Array(shownWindows(snapshot, group: group).enumerated()), id: \.element.id) { index, window in
                         if index > 0 { Spacer(minLength: 12) }
                         LimitRing(window: window, now: now, delay: 0.05 + 0.08 * Double(index))
+                            .id("\(active.id)/\(window.id)")
                     }
                 }
+            } else if store.signingInAccountIDs.contains(active.id) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Waiting for sign-in…").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
             } else if state.error == nil {
                 Text("Checking…").font(.system(size: 11)).foregroundStyle(.tertiary)
             }
             // With a reading on screen the error waits behind the title's warning glyph; without one it's all there is.
-            if snapshot == nil, let error = state.error {
-                Text("⚠︎ \(error.isNotConnected ? provider.signInHint : error.errorDescription ?? "")")
+            if snapshot == nil, !store.signingInAccountIDs.contains(active.id), let error = state.error {
+                Text("⚠︎ \(error.isNotConnected ? signInHint(for: active) : error.errorDescription ?? "")")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .padding(.top, 3)
             }
+
+            // Secondary accounts collapse into compact clickable radio rows right below the active rings.
+            if !otherAccounts.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(otherAccounts) { account in
+                        AccountStripRow(account: account,
+                                        state: store.state(forAccount: account.id),
+                                        isSigningIn: store.signingInAccountIDs.contains(account.id),
+                                        preferredGroup: preferredGroup,
+                                        now: now) {
+                            withAnimation(UsagePanelView.resize) {
+                                pickedGroup = nil
+                                store.settings.setActiveAccount(account.id, for: provider)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 9)
+            }
         }
         .padding(.top, showsTitle ? 9 : 6)
         .padding(.bottom, 8)
+    }
+
+    private func signInHint(for account: ProviderAccount) -> String {
+        if account.isManaged { return "Not signed in. Open Settings to sign in to \(account.displayLabel)." }
+        return provider.signInHint
     }
 
     /// The shown group's windows (or all of them when windows are account-wide), shortest first.
@@ -185,9 +232,151 @@ private struct ProviderLimits: View {
     }
 }
 
-/// Logo, name and plan, and a warning glyph while the reading shown is older than a failed refresh.
+/// One collapsed account row below a multi-account provider's rings: a status-colored radio circle, the
+/// account label and plan, and its compact window percentages. Clicking swaps it into the full rings.
+private struct AccountStripRow: View {
+    let account: ProviderAccount
+    let state: ProviderState
+    let isSigningIn: Bool
+    let preferredGroup: String?
+    let now: Date
+    let onSelect: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        let snapshot = state.snapshot?.current(at: now)
+        let group = snapshot?.shownGroup(preferring: preferredGroup)
+        let windows = snapshot.map { snap in
+            snap.windows.filter { $0.group == group }.sorted { $0.duration < $1.duration }
+        } ?? []
+        let mostConstrained = windows.max { $0.percent < $1.percent }
+        let band = mostConstrained.map { Theme.Band(window: $0, now: now) }
+
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                radioIndicator(band: band, hasError: state.error != nil && snapshot == nil)
+                Text(account.displayLabel)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(hovering ? .primary : .secondary)
+                    .lineLimit(1)
+                if let plan = snapshot?.plan {
+                    Text(plan)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if !windows.isEmpty {
+                    HStack(spacing: 5) {
+                        ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                            if index > 0 {
+                                Text("·").foregroundStyle(.quaternary)
+                            }
+                            let isCritical = Theme.Band(percent: window.percent) == .critical
+                            HStack(spacing: 2.5) {
+                                Text(Format.percent(window.percent))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(isCritical ? AnyShapeStyle(Theme.critical) : AnyShapeStyle(hovering ? .primary : .secondary))
+                                Text(compactWindowLabel(window))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                    .monospacedDigit()
+                    .fixedSize()
+                } else if isSigningIn {
+                    Text("Signing in…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                } else if let error = state.error {
+                    Text(error.isNotConnected ? "Not signed in" : "Unavailable")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.warning)
+                } else {
+                    Text("Checking…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(RoundedRectangle(cornerRadius: 8).fill(hovering ? Theme.fill2 : Theme.fill1))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .pointingHand()
+        .onHover { hovering = $0 }
+        .help(tooltip(snapshot: snapshot, windows: windows))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText(windows: windows))
+        .accessibilityHint("Switch to \(account.displayLabel)")
+    }
+
+    @ViewBuilder
+    private func radioIndicator(band: Theme.Band?, hasError: Bool) -> some View {
+        if isSigningIn {
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.7)
+                .frame(width: 9, height: 9)
+        } else if let band {
+            ZStack {
+                Circle()
+                    .fill(band.color.opacity(hovering ? 0.45 : 0.14))
+                Circle()
+                    .strokeBorder(band.color, lineWidth: 1.5)
+            }
+            .frame(width: 9, height: 9)
+        } else if hasError {
+            Circle()
+                .strokeBorder(Theme.warning, lineWidth: 1.5)
+                .frame(width: 9, height: 9)
+        } else {
+            Circle()
+                .strokeBorder(Color.primary.opacity(0.25), lineWidth: 1.25)
+                .frame(width: 9, height: 9)
+        }
+    }
+
+    private func compactWindowLabel(_ window: UsageWindow) -> String {
+        switch window.key {
+        case "weekly": "wk"
+        case "monthly": "mo"
+        default: window.shortLabel
+        }
+    }
+
+    private func tooltip(snapshot: ProviderSnapshot?, windows: [UsageWindow]) -> String {
+        var parts = ["Switch to \(account.displayLabel)"]
+        if let email = snapshot?.accountEmail { parts.append(email) }
+        else { parts.append(account.sourceSummary) }
+        if !windows.isEmpty {
+            let summary = windows.map { window in
+                let reset = window.resetsAt.map { " (resets in \(Format.until($0, now: now)))" } ?? ""
+                return "\(window.shortLabel) \(Format.percent(window.percent))\(reset)"
+            }.joined(separator: " · ")
+            parts.append(summary)
+        } else if let err = state.error?.errorDescription {
+            parts.append(err)
+        }
+        return parts.joined(separator: " — ")
+    }
+
+    private func accessibilityText(windows: [UsageWindow]) -> String {
+        let base = "\(account.provider.displayName) \(account.displayLabel)"
+        if windows.isEmpty { return base }
+        let readings = windows.map { "\($0.title) \(Format.percent($0.percent))" }.joined(separator: ", ")
+        return "\(base): \(readings)"
+    }
+}
+
+/// Logo, name, optional account badge, plan, and a warning glyph while the reading shown is older than a failed refresh.
 private struct ProviderTitle: View {
     let provider: ProviderID
+    var accountLabel: String? = nil
+    var accountDetail: String? = nil
     let state: ProviderState
     let now: Date
 
@@ -195,13 +384,25 @@ private struct ProviderTitle: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 6) {
             ProviderLogo(provider: provider, size: 14)
             Text(provider.displayName).font(.system(size: 12.5, weight: .semibold)).fixedSize()
+            if let accountLabel {
+                Text(accountLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .frame(height: 18)
+                    .background(Capsule().fill(Theme.fill2))
+                    .lineLimit(1)
+                    .layoutPriority(-1)
+                    .help(state.snapshot?.accountEmail ?? accountDetail ?? accountLabel)
+            }
             if let plan = state.snapshot?.plan {
                 Text(plan)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(accountLabel == nil ? .secondary : .tertiary)
+                    .lineLimit(1)
                     .fixedSize()
             }
             if let error = state.error, state.snapshot != nil {
