@@ -12,17 +12,56 @@ nonisolated enum AntigravityProvider {
 
     private static let command = "agy -p /usage"
 
-    static func fetch() async throws -> ProviderSnapshot {
+    static func fetch(account: ProviderAccount = .default(for: .antigravity)) async throws -> ProviderSnapshot {
         guard let agy = await Shell.which("agy") else { throw ProviderError.commandNotFound(.antigravity, command: "agy") }
         // Print mode never leaves a conversation behind, but run it outside any project anyway.
         let workDir = AppPaths.supportDirectory.appending(path: "agy-probe", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-        let output = try await Shell.run(agy, ["-p", "/usage", "--output-format", "json"], cwd: workDir, timeout: 30)
+        var environment: [String: String]?
+        if let profileDir = account.profileDirectoryURL {
+            environment = Shell.environment(forExecutable: agy, extra: [
+                "GEMINI_HOME": profileDir.standardizedFileURL.path,
+            ])
+        }
+        let output = try await Shell.run(agy, ["-p", "/usage", "--output-format", "json"],
+                                         cwd: workDir, environment: environment, timeout: 30)
         guard output.status == 0, let json = try? JSON(data: Data(output.stdout.utf8)),
               json["status"].string == "SUCCESS" else {
             throw ProviderCLI.failure(.antigravity, command: command, output: output)
         }
-        return try parseUsage(json["command"]["data"], fetchedAt: .now)
+        var snapshot = try parseUsage(json["command"]["data"], fetchedAt: .now)
+        snapshot.accountID = account.id
+        return snapshot
+    }
+
+    /// `agy` signs in interactively; opens Terminal with `GEMINI_HOME` pointed at `profileDirectory`
+    /// and polls `/usage` until the sign-in completes (or is cancelled).
+    static func signIn(profileDirectory: URL, account: ProviderAccount) async throws {
+        try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        guard let agy = await Shell.which("agy") else {
+            throw ProviderError.commandNotFound(.antigravity, command: "agy")
+        }
+        func shellQuote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let command = "GEMINI_HOME=\(shellQuote(profileDirectory.standardizedFileURL.path)) \(shellQuote(agy))"
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        let open = try await Shell.run("/usr/bin/osascript", ["-e", script], timeout: 15)
+        guard open.status == 0 else {
+            throw ProviderCLI.failure(.antigravity, command: "osascript", output: open)
+        }
+        // Poll until `/usage` succeeds or 3 minutes elapse.
+        let deadline = Date.now.addingTimeInterval(180)
+        while Date.now < deadline {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .seconds(3))
+            if (try? await fetch(account: account)) != nil { return }
+        }
+        throw ProviderError.notSignedIn(.antigravity)
     }
 
     /// `data` is the `/usage` payload: `groups[].buckets[]` with `window` ("5h", "weekly"),

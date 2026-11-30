@@ -39,7 +39,7 @@ actor LocalUsageScanner {
     private var cacheDirectory: URL { AppPaths.supportDirectory.appending(path: "local-usage-cache", directoryHint: .isDirectory) }
 
     /// `readProtectedFolders`: whether project folders macOS guards may be read to find their repository.
-    func scan(now: Date = .now, readProtectedFolders: Bool) async -> [ProviderID: LocalUsageReport] {
+    func scan(now: Date = .now, readProtectedFolders: Bool, accounts: [ProviderAccount] = []) async -> [ProviderID: LocalUsageReport] {
         if pricing == nil || pricing!.fetchedAt.map({ now.timeIntervalSince($0) > 24 * 3600 }) ?? true {
             pricing = await PricingTable.load()
         }
@@ -48,7 +48,7 @@ actor LocalUsageScanner {
         var seen = Set<String>()
         var changed: [String] = []
 
-        for (source, roots) in Self.roots() {
+        for (source, roots) in Self.roots(accounts: accounts) {
             for file in Self.logFiles(in: roots, source: source, modifiedAfter: cutoff) {
                 seen.insert(file.path)
                 let previous = files[file.path]
@@ -96,18 +96,46 @@ actor LocalUsageScanner {
         var path: String { url.path }
     }
 
-    private static func roots() -> [(LocalSource, [URL])] {
+    private static func roots(accounts: [ProviderAccount] = []) -> [(LocalSource, [URL])] {
         let home = URL.homeDirectory
         let env = ProcessInfo.processInfo.environment
-        let claudeRoots = env["CLAUDE_CONFIG_DIR"].map {
-            $0.split(separator: ",").map { URL(fileURLWithPath: String($0)).appending(path: "projects") }
+        var claudeRoots = env["CLAUDE_CONFIG_DIR"].map {
+            $0.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).appending(path: "projects") }
         } ?? [home.appending(path: ".claude/projects"), home.appending(path: ".config/claude/projects")]
         let codexHome = CodexProvider.codexHome
+        var codexRoots = [codexHome.appending(path: "sessions"), codexHome.appending(path: "archived_sessions")]
+        var antigravityRoots = AntigravityLogs.conversationDirectories()
+        var museRoots = [MuseProvider.sessionsDirectory]
+
+        for account in accounts {
+            guard let dir = account.profileDirectoryURL else { continue }
+            switch account.provider {
+            case .claude:
+                claudeRoots.append(dir.appending(path: "projects", directoryHint: .isDirectory))
+            case .codex:
+                codexRoots.append(dir.appending(path: "sessions", directoryHint: .isDirectory))
+                codexRoots.append(dir.appending(path: "archived_sessions", directoryHint: .isDirectory))
+            case .antigravity:
+                antigravityRoots.append(dir.appending(path: "antigravity-cli/conversations", directoryHint: .isDirectory))
+                antigravityRoots.append(dir.appending(path: "antigravity-acp/conversations", directoryHint: .isDirectory))
+            case .muse:
+                museRoots.append(dir.appending(path: "sessions", directoryHint: .isDirectory))
+            }
+        }
+
+        func unique(_ urls: [URL]) -> [URL] {
+            var seen = Set<String>()
+            return urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
+        }
+
         return [
-            (.claudeCode, claudeRoots),
-            (.codexCLI, [codexHome.appending(path: "sessions"), codexHome.appending(path: "archived_sessions")]),
-            (.antigravity, AntigravityLogs.conversationDirectories()),
-            (.museCode, [MuseProvider.sessionsDirectory]),
+            (.claudeCode, unique(claudeRoots)),
+            (.codexCLI, unique(codexRoots)),
+            (.antigravity, unique(antigravityRoots)),
+            (.museCode, unique(museRoots)),
             (.omp, [home.appending(path: ".omp/agent/sessions")]),
         ]
     }

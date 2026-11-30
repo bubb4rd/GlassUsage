@@ -4,20 +4,26 @@ import Observation
 
 @Observable
 final class UsageStore {
-    private(set) var states: [ProviderID: ProviderState] = [:]
+    /// Latest reading and error per `ProviderAccount.id`.
+    private(set) var states: [String: ProviderState] = [:]
     private(set) var isRefreshing = false
     private(set) var lastRefresh: Date?
     /// Token and spend reports from local agent logs.
     private(set) var localReports: [ProviderID: LocalUsageReport] = [:]
     private(set) var isScanningLogs = false
+    /// Accounts whose CLI sign-in flow is currently open in the browser/Terminal.
+    private(set) var signingInAccountIDs: Set<String> = []
+    /// Last sign-in failure message per account ID, shown inline in Settings.
+    private(set) var signInErrors: [String: String] = [:]
 
     let settings: AppSettings
     /// Near-limit and reset notifications for tracked providers.
     let alerts = LimitAlerts()
 
     private var loop: Task<Void, Never>?
-    /// Providers the usage service rate limited: when to ask again, and how many limits in a row.
-    @ObservationIgnored private var backoff: [ProviderID: (until: Date, strikes: Int)] = [:]
+    /// Accounts the usage service rate limited: when to ask again, and how many limits in a row.
+    @ObservationIgnored private var backoff: [String: (until: Date, strikes: Int)] = [:]
+    @ObservationIgnored private var signInTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var isOnline: Bool?
@@ -45,8 +51,12 @@ final class UsageStore {
         pathMonitor.start(queue: .main)
     }
 
+    func state(forAccount accountID: String) -> ProviderState {
+        states[accountID] ?? ProviderState()
+    }
+
     func state(for provider: ProviderID) -> ProviderState {
-        states[provider] ?? ProviderState()
+        state(forAccount: settings.activeAccount(for: provider).id)
     }
 
     /// Turning on `readProtectedFolders` can merge projects in Documents into their repositories; show that now
@@ -64,7 +74,31 @@ final class UsageStore {
     /// `layout` (by default the menu bar's) as drawn from the latest readings. A provider that isn't tracked has
     /// no reading to give, so its rings draw empty.
     func menuBarIcons(_ layout: MenuBarLayout? = nil, now: Date = .now) -> [ResolvedIcon] {
-        (layout ?? settings.menuBarLayout).resolve(now: now) { settings.isEnabled($0) ? state(for: $0) : nil }
+        (layout ?? settings.menuBarLayout).resolve(now: now) { ring in
+            guard settings.isEnabled(ring.provider) else { return (nil, nil) }
+            let list = settings.accounts(for: ring.provider)
+            if list.count <= 1 {
+                return (state(forAccount: list[0].id), nil)
+            }
+            if let explicit = ring.accountID, let match = list.first(where: { $0.id == explicit }) {
+                return (state(forAccount: match.id), match.displayLabel)
+            }
+            // No specific account pinned: follow whichever account is closest to its limit.
+            let best = list.max { a, b in
+                let aPct = state(forAccount: a.id).snapshot?.current(at: now)
+                    .menuBarReading(preferring: ring.group).mostConstrained?.percent ?? -1
+                let bPct = state(forAccount: b.id).snapshot?.current(at: now)
+                    .menuBarReading(preferring: ring.group).mostConstrained?.percent ?? -1
+                return aPct < bPct
+            }
+            let chosen: ProviderAccount
+            if let best, state(forAccount: best.id).snapshot != nil {
+                chosen = best
+            } else {
+                chosen = settings.activeAccount(for: ring.provider)
+            }
+            return (state(forAccount: chosen.id), chosen.displayLabel)
+        }
     }
 
     /// (Re)starts the refresh loop: a refresh now (or after `delay`), then one per refresh interval.
@@ -85,7 +119,7 @@ final class UsageStore {
     /// The refresh interval, cut short so a fresh reading lands just after a window resets.
     private func nextRefreshDelay(now: Date = .now) -> TimeInterval {
         let interval = TimeInterval(settings.refreshMinutes * 60)
-        let reset = settings.enabledProviders.compactMap { states[$0]?.snapshot?.nextReset(after: now) }.min()
+        let reset = settings.enabledAccounts.compactMap { states[$0.id]?.snapshot?.nextReset(after: now) }.min()
         guard let reset else { return interval }
         return min(interval, max(reset.timeIntervalSince(now) + 5, 30))
     }
@@ -107,37 +141,140 @@ final class UsageStore {
         // Log scanning is independent of the network; don't make the gauges wait for it.
         Task { await scanLocalLogs() }
         let now = Date.now
-        await withTaskGroup(of: (ProviderID, Result<ProviderSnapshot, ProviderError>).self) { group in
-            // A rate-limited provider keeps its reading and error until its backoff ends, even on ⌘R.
-            for provider in settings.enabledProviders where (backoff[provider]?.until ?? .distantPast) <= now {
-                states[provider, default: ProviderState()].isLoading = true
-                group.addTask { (provider, await Self.fetch(provider)) }
+        let accounts = settings.enabledAccounts
+        await withTaskGroup(of: (ProviderAccount, Result<ProviderSnapshot, ProviderError>).self) { group in
+            // A rate-limited account keeps its reading and error until its backoff ends, even on ⌘R.
+            for account in accounts where (backoff[account.id]?.until ?? .distantPast) <= now {
+                states[account.id, default: ProviderState()].isLoading = true
+                group.addTask { (account, await Self.fetch(account)) }
             }
-            for await (provider, result) in group {
-                var state = states[provider, default: ProviderState()]
-                state.isLoading = false
-                switch result {
-                case .success(let snapshot):
-                    state.snapshot = snapshot
-                    state.error = nil
-                    backoff[provider] = nil
-                    alerts.check(snapshot, level: settings.limitAlert)
-                case .failure(.rateLimited(let until)):
-                    // The service's Retry-After when it sends one, else 5, 10, 20… minutes, at most an hour.
-                    let strikes = (backoff[provider]?.strikes ?? 0) + 1
-                    let fallback = now.addingTimeInterval(min(300 * pow(2, Double(strikes - 1)), 3600))
-                    let retryAt = min(until ?? fallback, now.addingTimeInterval(3600))
-                    backoff[provider] = (retryAt, strikes)
-                    state.error = .rateLimited(until: retryAt)
-                case .failure(let error):
-                    // Keep the last good reading on screen; its timestamp shows its age.
-                    state.error = error
-                    if error.isNotConnected { state.snapshot = nil }
-                }
-                states[provider] = state
+            for await (account, result) in group {
+                apply(result, for: account, now: now)
             }
         }
         persistSnapshots()
+    }
+
+    /// Fetches a single account immediately (after linking a profile or completing sign-in).
+    func refresh(account: ProviderAccount) async {
+        let now = Date.now
+        states[account.id, default: ProviderState()].isLoading = true
+        let result = await Self.fetch(account)
+        apply(result, for: account, now: now)
+        persistSnapshots()
+    }
+
+    private func apply(_ result: Result<ProviderSnapshot, ProviderError>, for account: ProviderAccount, now: Date) {
+        // Ignore late results if the account was removed while the fetch was in flight.
+        guard let current = settings.account(id: account.id) else { return }
+        var state = states[account.id, default: ProviderState()]
+        state.isLoading = false
+        switch result {
+        case .success(var snapshot):
+            snapshot.accountID = account.id
+            state.snapshot = snapshot
+            state.error = nil
+            backoff[account.id] = nil
+            let accountLabel = settings.accounts(for: current.provider).count > 1 ? current.displayLabel : nil
+            alerts.check(snapshot, accountLabel: accountLabel, level: settings.limitAlert)
+        case .failure(.rateLimited(let until)):
+            // The service's Retry-After when it sends one, else 5, 10, 20… minutes, at most an hour.
+            let strikes = (backoff[account.id]?.strikes ?? 0) + 1
+            let fallback = now.addingTimeInterval(min(300 * pow(2, Double(strikes - 1)), 3600))
+            let retryAt = min(until ?? fallback, now.addingTimeInterval(3600))
+            backoff[account.id] = (retryAt, strikes)
+            state.error = .rateLimited(until: retryAt)
+        case .failure(let error):
+            // Keep the last good reading on screen; its timestamp shows its age.
+            state.error = error
+            if error.isNotConnected { state.snapshot = nil }
+        }
+        states[account.id] = state
+    }
+
+    // MARK: Account management & sign-in
+
+    /// Creates a GlassUsage-managed isolated profile and starts the provider's CLI OAuth sign-in flow.
+    @discardableResult
+    func addManagedAccount(provider: ProviderID, label: String) -> ProviderAccount {
+        let token = String(UUID().uuidString.prefix(8)).lowercased()
+        let account = ProviderAccount(
+            id: "\(provider.rawValue)-\(token)",
+            provider: provider,
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines),
+            source: .managed(token)
+        )
+        settings.addAccount(account)
+        startSignIn(for: account)
+        return account
+    }
+
+    /// Links an existing local CLI or ADE profile directory and fetches its limits immediately.
+    /// If the directory is already linked for `provider`, refreshes and returns the existing account.
+    @discardableResult
+    func addLinkedAccount(provider: ProviderID, label: String, path: String) -> ProviderAccount {
+        let expanded = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path
+        if let existing = settings.accounts(for: provider).first(where: { $0.normalizedDirectoryPath == expanded }) {
+            settings.setEnabled(provider, true)
+            Task { await refresh(account: existing) }
+            return existing
+        }
+        let token = String(UUID().uuidString.prefix(8)).lowercased()
+        let account = ProviderAccount(
+            id: "\(provider.rawValue)-\(token)",
+            provider: provider,
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines),
+            source: .profileDirectory(expanded)
+        )
+        settings.addAccount(account)
+        Task {
+            await refresh(account: account)
+            await scanLocalLogs()
+        }
+        return account
+    }
+
+    /// Launches the provider's CLI sign-in flow for `account` (survives closing the panel).
+    func startSignIn(for account: ProviderAccount) {
+        guard let profileDir = account.profileDirectoryURL else { return }
+        cancelSignIn(for: account.id)
+        signInErrors[account.id] = nil
+        signingInAccountIDs.insert(account.id)
+        signInTasks[account.id] = Task { [weak self] in
+            let outcome = await Self.runSignIn(account: account, profileDirectory: profileDir)
+            guard let self, !Task.isCancelled else { return }
+            self.signingInAccountIDs.remove(account.id)
+            self.signInTasks[account.id] = nil
+            guard self.settings.account(id: account.id) != nil else { return }
+            switch outcome {
+            case .success:
+                self.signInErrors[account.id] = nil
+                await self.refresh(account: account)
+                await self.scanLocalLogs()
+            case .failure(let error):
+                self.signInErrors[account.id] = error.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+
+    func cancelSignIn(for accountID: String) {
+        signInTasks[accountID]?.cancel()
+        signInTasks[accountID] = nil
+        signingInAccountIDs.remove(accountID)
+    }
+
+    func removeAccount(_ account: ProviderAccount) {
+        guard settings.removeAccount(account.id) else { return }
+        cancelSignIn(for: account.id)
+        signInErrors[account.id] = nil
+        states[account.id] = nil
+        backoff[account.id] = nil
+        alerts.clearPending(accountID: account.id)
+        if account.isManaged, let dir = account.profileDirectoryURL {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        persistSnapshots()
+        Task { await scanLocalLogs() }
     }
 
     func scanLocalLogs() async {
@@ -145,20 +282,22 @@ final class UsageStore {
         isScanningLogs = true
         defer { isScanningLogs = false }
         var readProtected: Bool
+        var accounts: [ProviderAccount]
         repeat {
             readProtected = settings.readProtectedFolders
-            localReports = await LocalUsageScanner.shared.scan(readProtectedFolders: readProtected)
-        } while readProtected != settings.readProtectedFolders
+            accounts = settings.enabledAccounts
+            localReports = await LocalUsageScanner.shared.scan(readProtectedFolders: readProtected, accounts: accounts)
+        } while readProtected != settings.readProtectedFolders || accounts != settings.enabledAccounts
     }
 
     @concurrent
-    private nonisolated static func fetch(_ provider: ProviderID) async -> Result<ProviderSnapshot, ProviderError> {
+    private nonisolated static func fetch(_ account: ProviderAccount) async -> Result<ProviderSnapshot, ProviderError> {
         do {
-            switch provider {
-            case .claude: return .success(try await ClaudeProvider.fetch())
-            case .codex: return .success(try await CodexProvider.fetch())
-            case .antigravity: return .success(try await AntigravityProvider.fetch())
-            case .muse: return .success(try await MuseProvider.fetch())
+            switch account.provider {
+            case .claude: return .success(try await ClaudeProvider.fetch(account: account))
+            case .codex: return .success(try await CodexProvider.fetch(account: account))
+            case .antigravity: return .success(try await AntigravityProvider.fetch(account: account))
+            case .muse: return .success(try await MuseProvider.fetch(account: account))
             }
         } catch let error as ProviderError {
             return .failure(error)
@@ -166,6 +305,23 @@ final class UsageStore {
             return .failure(.network(error.code == .notConnectedToInternet ? "You're offline." : error.localizedDescription))
         } catch {
             return .failure(.network(error.localizedDescription))
+        }
+    }
+
+    @concurrent
+    private nonisolated static func runSignIn(account: ProviderAccount, profileDirectory: URL) async -> Result<Void, ProviderError> {
+        do {
+            switch account.provider {
+            case .claude: try await ClaudeProvider.signIn(profileDirectory: profileDirectory)
+            case .codex: try await CodexProvider.signIn(profileDirectory: profileDirectory)
+            case .antigravity: try await AntigravityProvider.signIn(profileDirectory: profileDirectory, account: account)
+            case .muse: try await MuseProvider.signIn(profileDirectory: profileDirectory)
+            }
+            return .success(())
+        } catch let error as ProviderError {
+            return .failure(error)
+        } catch {
+            return .failure(.commandFailed(error.localizedDescription))
         }
     }
 
@@ -180,7 +336,7 @@ final class UsageStore {
         guard let data = UserDefaults.standard.data(forKey: Self.snapshotsKey),
               let snapshots = try? JSONDecoder().decode([ProviderSnapshot].self, from: data) else { return }
         for snapshot in snapshots {
-            states[snapshot.provider] = ProviderState(snapshot: snapshot)
+            states[snapshot.resolvedAccountID] = ProviderState(snapshot: snapshot)
         }
     }
 }

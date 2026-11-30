@@ -19,9 +19,9 @@ enum LimitAlertRules {
         let body: String
     }
 
-    static func evaluate(_ snapshot: ProviderSnapshot, threshold: Double, now: Date,
+    static func evaluate(_ snapshot: ProviderSnapshot, accountLabel: String? = nil, threshold: Double, now: Date,
                          pending: inout [String: Pending]) -> [Alert] {
-        let prefix = snapshot.provider.rawValue + "/"
+        let prefix = snapshot.resolvedAccountID + "/"
         var alerts: [Alert] = []
 
         // Resets first, so a window whose new period is already past the level can alert again.
@@ -38,7 +38,7 @@ enum LimitAlertRules {
         for window in snapshot.windows where window.percent >= threshold {
             let key = prefix + window.id
             guard pending[key] == nil else { continue }
-            let label = label(snapshot.provider, window)
+            let label = label(snapshot.provider, accountLabel: accountLabel, window)
             pending[key] = Pending(label: label, resetsAt: window.resetsAt)
             let body = window.resetsAt.map { "Resets in \(Format.until($0, now: now)), \(Format.clock($0, now: now))." }
                 ?? "Close to the limit."
@@ -47,9 +47,10 @@ enum LimitAlertRules {
         return alerts
     }
 
-    /// "Claude session", "Antigravity Gemini weekly".
-    static func label(_ provider: ProviderID, _ window: UsageWindow) -> String {
-        [provider.displayName, window.group, window.title.lowercased()].compactMap { $0 }.joined(separator: " ")
+    /// "Claude session", "Claude (Work) session", "Antigravity Gemini weekly".
+    static func label(_ provider: ProviderID, accountLabel: String? = nil, _ window: UsageWindow) -> String {
+        let name = accountLabel.map { "\(provider.displayName) (\($0))" } ?? provider.displayName
+        return [name, window.group, window.title.lowercased()].compactMap { $0 }.joined(separator: " ")
     }
 }
 
@@ -86,14 +87,14 @@ final class LimitAlerts: NSObject, UNUserNotificationCenterDelegate {
         isBlocked = await center.notificationSettings().authorizationStatus == .denied
     }
 
-    /// Call with each successful reading of a tracked provider.
-    func check(_ snapshot: ProviderSnapshot, level: LimitAlertLevel, now: Date = .now) {
+    /// Call with each successful reading of a tracked provider account.
+    func check(_ snapshot: ProviderSnapshot, accountLabel: String? = nil, level: LimitAlertLevel, now: Date = .now) {
         guard let threshold = level.threshold else {
             // Turning alerts off forgets what was pending, so turning them on starts fresh.
             if !pending.isEmpty { pending = [:]; save() }
             return
         }
-        let alerts = LimitAlertRules.evaluate(snapshot, threshold: threshold, now: now, pending: &pending)
+        let alerts = LimitAlertRules.evaluate(snapshot, accountLabel: accountLabel, threshold: threshold, now: now, pending: &pending)
         guard !alerts.isEmpty else { return }
         save()
         for alert in alerts {
@@ -103,6 +104,15 @@ final class LimitAlerts: NSObject, UNUserNotificationCenterDelegate {
             content.sound = .default
             center?.add(UNNotificationRequest(identifier: alert.id, content: content, trigger: nil), withCompletionHandler: nil)
         }
+    }
+
+    /// Drops any pending reset alerts for an account that was removed.
+    func clearPending(accountID: String) {
+        let prefix = accountID + "/"
+        let keys = pending.keys.filter { $0.hasPrefix(prefix) }
+        guard !keys.isEmpty else { return }
+        for key in keys { pending[key] = nil }
+        save()
     }
 
     private func save() {

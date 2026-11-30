@@ -4,7 +4,7 @@ import ServiceManagement
 
 @Observable
 final class AppSettings {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     /// Providers whose limits are tracked; each is stored as `provider.<id>.enabled`.
     private var enabled: Set<ProviderID> {
@@ -13,6 +13,15 @@ final class AppSettings {
                 defaults.set(enabled.contains(provider), forKey: Keys.enabled(provider))
             }
         }
+    }
+    /// Configured accounts across all providers. Every provider always keeps at least one account
+    /// (seeded with its default CLI login on first launch).
+    private(set) var accounts: [ProviderAccount] {
+        didSet { defaults.set(Self.encode(accounts), forKey: Keys.accounts) }
+    }
+    /// Selected account ID per provider in the panel, keyed by `ProviderID.rawValue`.
+    private var activeAccounts: [String: String] {
+        didSet { defaults.set(activeAccounts, forKey: Keys.activeAccounts) }
     }
     /// Peek at usage by hovering the menu bar icon, in addition to clicking.
     var openOnHover: Bool { didSet { defaults.set(openOnHover, forKey: Keys.hover) } }
@@ -67,7 +76,8 @@ final class AppSettings {
 
     static let refreshChoices = [2, 5, 10, 15, 30]
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let fm = FileManager.default
         // Track every provider whose CLI has been set up on this Mac; Antigravity also through T3 Code.
         let installed: [ProviderID: [String]] = [
@@ -91,9 +101,14 @@ final class AppSettings {
             if !legacy { defaults.set("off", forKey: Keys.legacyPercent) }
             defaults.removeObject(forKey: Keys.legacyPercentSwitch)
         }
-        let defaults = defaults
         let enabled = Set(ProviderID.allCases.filter { defaults.bool(forKey: Keys.enabled($0)) })
         self.enabled = enabled
+        var storedAccounts = Self.decodeAccounts(defaults.data(forKey: Keys.accounts)) ?? []
+        for provider in ProviderID.allCases where !storedAccounts.contains(where: { $0.provider == provider }) {
+            storedAccounts.append(.default(for: provider))
+        }
+        self.accounts = storedAccounts
+        self.activeAccounts = defaults.dictionary(forKey: Keys.activeAccounts) as? [String: String] ?? [:]
         openOnHover = defaults.bool(forKey: Keys.hover)
         let panelGroups = defaults.dictionary(forKey: Keys.panelGroups) as? [String: String] ?? [:]
         self.panelGroups = panelGroups
@@ -146,6 +161,92 @@ final class AppSettings {
         if isOn { enabled.insert(provider) } else { enabled.remove(provider) }
     }
 
+    // MARK: Accounts
+
+    func accounts(for provider: ProviderID) -> [ProviderAccount] {
+        let list = accounts.filter { $0.provider == provider }
+        return list.isEmpty ? [.default(for: provider)] : list
+    }
+
+    func account(id: String) -> ProviderAccount? {
+        accounts.first { $0.id == id }
+    }
+
+    /// All configured accounts for enabled providers.
+    var enabledAccounts: [ProviderAccount] {
+        enabledProviders.flatMap { accounts(for: $0) }
+    }
+
+    /// Whether any provider has more than one configured account.
+    var hasMultipleAccounts: Bool {
+        ProviderID.allCases.contains { accounts(for: $0).count > 1 }
+    }
+
+    var accountsByProvider: [ProviderID: [ProviderAccount]] {
+        Dictionary(uniqueKeysWithValues: ProviderID.allCases.map { ($0, accounts(for: $0)) })
+    }
+
+    /// The account currently expanded in the panel for `provider`.
+    func activeAccount(for provider: ProviderID) -> ProviderAccount {
+        let list = accounts(for: provider)
+        if let id = activeAccounts[provider.rawValue], let match = list.first(where: { $0.id == id }) {
+            return match
+        }
+        return list[0]
+    }
+
+    func setActiveAccount(_ id: String, for provider: ProviderID) {
+        activeAccounts[provider.rawValue] = id
+    }
+
+    func addAccount(_ account: ProviderAccount) {
+        if !accounts.contains(where: { $0.id == account.id }) {
+            accounts.append(account)
+        }
+        setEnabled(account.provider, true)
+    }
+
+    func renameAccount(_ id: String, to label: String) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        accounts[index].label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Removes `id` as long as its provider keeps at least one other account, clearing references to it.
+    @discardableResult
+    func removeAccount(_ id: String) -> Bool {
+        guard let target = accounts.first(where: { $0.id == id }) else { return false }
+        let siblings = accounts.filter { $0.provider == target.provider && $0.id != id }
+        guard !siblings.isEmpty else { return false }
+        accounts.removeAll { $0.id == id }
+        if activeAccounts[target.provider.rawValue] == id {
+            activeAccounts[target.provider.rawValue] = siblings[0].id
+        }
+        // Any menu bar ring pointing at the removed account (or any explicit account once only one remains)
+        // falls back to "Closest to limit" so layouts still match single-account presets.
+        let clearAllForProvider = siblings.count == 1 ? target.provider : nil
+        if let cleared = Self.clearingAccount(id, providerToClear: clearAllForProvider, in: menuBarLayout) {
+            menuBarLayout = cleared
+        }
+        if let custom = customMenuBarLayout,
+           let cleared = Self.clearingAccount(id, providerToClear: clearAllForProvider, in: custom) {
+            customMenuBarLayout = cleared
+        }
+        return true
+    }
+
+    private static func clearingAccount(_ id: String, providerToClear: ProviderID? = nil, in layout: MenuBarLayout) -> MenuBarLayout? {
+        func shouldClear(_ ring: RingSource) -> Bool {
+            ring.accountID == id || (providerToClear == ring.provider && ring.accountID != nil)
+        }
+        var updated = layout
+        var changed = false
+        for i in updated.icons.indices {
+            if shouldClear(updated.icons[i].outer) { updated.icons[i].outer.accountID = nil; changed = true }
+            if let inner = updated.icons[i].inner, shouldClear(inner) { updated.icons[i].inner?.accountID = nil; changed = true }
+        }
+        return changed ? updated : nil
+    }
+
     /// The model group the panel opens on for `provider`.
     func panelGroup(for provider: ProviderID) -> String? {
         panelGroups[provider.rawValue]
@@ -171,14 +272,20 @@ final class AppSettings {
     /// `spendLists` in tab order.
     var shownSpendLists: [SpendBreakdown] { SpendBreakdown.allCases.filter(spendLists.contains) }
 
-    private static func encode(_ layout: MenuBarLayout) -> Data? { try? JSONEncoder().encode(layout) }
+    private static func encode<T: Encodable>(_ value: T) -> Data? { try? JSONEncoder().encode(value) }
 
     private static func decode(_ data: Data?) -> MenuBarLayout? {
         data.flatMap { try? JSONDecoder().decode(MenuBarLayout.self, from: $0) }
     }
 
+    private static func decodeAccounts(_ data: Data?) -> [ProviderAccount]? {
+        data.flatMap { try? JSONDecoder().decode([ProviderAccount].self, from: $0) }
+    }
+
     private enum Keys {
         static func enabled(_ provider: ProviderID) -> String { "provider.\(provider.rawValue).enabled" }
+        static let accounts = "providerAccounts"
+        static let activeAccounts = "activeAccounts"
         static let hover = "openOnHover"
         static let menuBarLayout = "menuBarLayout"
         static let customMenuBarLayout = "customMenuBarLayout"

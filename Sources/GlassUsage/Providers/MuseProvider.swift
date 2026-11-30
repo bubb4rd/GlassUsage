@@ -21,15 +21,38 @@ nonisolated enum MuseProvider {
 
     private static let command = "muse usage"
 
-    static func fetch() async throws -> ProviderSnapshot {
+    static func fetch(account: ProviderAccount = .default(for: .muse)) async throws -> ProviderSnapshot {
         guard let muse = await Shell.which("muse") else { throw ProviderError.commandNotFound(.muse, command: "muse") }
-        var environment = ProcessInfo.processInfo.environment
-        environment["MUSE_NO_AUTO_UPDATE"] = "1"
+        let environment = Self.environment(forExecutable: muse, profileDirectory: account.profileDirectoryURL)
         let output = try await Shell.run(muse, ["usage", "--json"], environment: environment, timeout: 20)
         guard output.status == 0, let json = try? JSON(data: Data(output.stdout.utf8)) else {
             throw ProviderCLI.failure(.muse, command: command, output: output)
         }
-        return try parseUsage(json, fetchedAt: .now)
+        var snapshot = try parseUsage(json, fetchedAt: .now)
+        snapshot.accountID = account.id
+        return snapshot
+    }
+
+    static func signIn(profileDirectory: URL) async throws {
+        try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        guard let muse = await Shell.which("muse") else {
+            throw ProviderError.commandNotFound(.muse, command: "muse")
+        }
+        let environment = Self.environment(forExecutable: muse, profileDirectory: profileDirectory)
+        let output = try await Shell.run(muse, ["login"], cwd: profileDirectory, environment: environment, timeout: 300)
+        guard output.status == 0 else {
+            throw ProviderCLI.failure(.muse, command: "muse login", output: output)
+        }
+    }
+
+    private static func environment(forExecutable muse: String, profileDirectory: URL?) -> [String: String] {
+        var extra = ["MUSE_NO_AUTO_UPDATE": "1"]
+        if let profileDir = profileDirectory?.standardizedFileURL {
+            extra["MUSE_AUTH_PATH"] = profileDir.appending(path: "auth.json").path
+            extra["MUSE_SESSIONS_DIR"] = profileDir.appending(path: "sessions").path
+            extra["XDG_CONFIG_HOME"] = profileDir.path
+        }
+        return Shell.environment(forExecutable: muse, extra: extra)
     }
 
     /// `{"allowance": {"tier", "window": {"usedPercent", "resetsAtMs", "windowDurationMins"?}, "weekly": {…}}}`.

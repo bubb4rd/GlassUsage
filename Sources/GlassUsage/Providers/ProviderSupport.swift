@@ -92,9 +92,23 @@ nonisolated enum Shell {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
         defer { watchdog.cancel() }
-        try await withCheckedThrowingContinuation { (exited: CheckedContinuation<Void, Error>) in
-            process.terminationHandler = { _ in exited.resume() }
-            do { try process.run() } catch { exited.resume(throwing: error) }
+        try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (exited: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else {
+                    exited.resume(throwing: CancellationError())
+                    return
+                }
+                process.terminationHandler = { _ in exited.resume() }
+                do {
+                    try process.run()
+                    if Task.isCancelled, process.isRunning { process.terminate() }
+                } catch {
+                    exited.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if process.isRunning { process.terminate() }
         }
         // The pipes close as the process exits, unless something it started still holds them: wait a second at most.
         var waited = 0
@@ -104,6 +118,16 @@ nonisolated enum Shell {
         }
         return Output(status: process.terminationStatus, stdout: String(decoding: stdout.finish(), as: UTF8.self),
                       stderr: String(decoding: stderr.finish(), as: UTF8.self))
+    }
+
+    /// Process environment with `executable`'s bin directory prepended to `PATH` so Node/runtime helpers resolve.
+    static func environment(forExecutable executable: String, extra: [String: String] = [:]) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let binDir = URL(fileURLWithPath: executable).deletingLastPathComponent().path
+        env["PATH"] = [binDir, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"]
+            .joined(separator: ":")
+        for (key, value) in extra { env[key] = value }
+        return env
     }
 
     /// Collects a pipe's output as it arrives, until its end or until `finish`.

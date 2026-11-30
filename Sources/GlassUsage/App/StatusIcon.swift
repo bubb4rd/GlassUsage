@@ -82,16 +82,18 @@ enum StatusIcon {
     }
 
     /// One line per icon naming what each ring reads, for the tooltip and VoiceOver: "Claude: Weekly 62% · Session 34%",
-    /// or "Claude: Weekly 62% · Codex: Weekly 88%" when the rings read different providers.
+    /// or "Claude (Work): Weekly 62% · Claude (Personal): Weekly 28%" when rings read different accounts or providers.
     static func description(_ icons: [ResolvedIcon]) -> [String] {
         icons.map { icon in
             guard !icon.rings.isEmpty else { return "\(icon.icon.outer.provider.displayName): no reading" }
             var line = ""
-            var provider: ProviderID?
+            var lastHeader: String?
             for ring in icon.rings {
-                if ring.source.provider != provider {
-                    provider = ring.source.provider
-                    line += (line.isEmpty ? "" : " · ") + "\(ring.source.provider.displayName): "
+                let header = ring.accountLabel.map { "\(ring.source.provider.displayName) (\($0))" }
+                    ?? ring.source.provider.displayName
+                if header != lastHeader {
+                    lastHeader = header
+                    line += (line.isEmpty ? "" : " · ") + "\(header): "
                 } else if ring.window == nil {
                     // Both rings of a provider without a reading say so once.
                     continue

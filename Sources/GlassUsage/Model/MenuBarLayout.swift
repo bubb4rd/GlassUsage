@@ -25,6 +25,8 @@ nonisolated struct MenuBarIcon: Codable, Hashable, Sendable {
 nonisolated struct RingSource: Codable, Hashable, Sendable {
     var provider: ProviderID
     var window: RingWindow
+    /// For providers with multiple accounts, the account to read; nil follows the account closest to its limit.
+    var accountID: String? = nil
     /// For providers that meter model groups separately (Antigravity), the group to read; nil, or a group the
     /// provider no longer reports, follows the group closest to its limit.
     var group: String? = nil
@@ -91,8 +93,8 @@ nonisolated enum MenuBarPreset: CaseIterable, Sendable {
 // MARK: Presets and migration
 
 nonisolated extension MenuBarLayout {
-    static func classic(_ provider: ProviderID, group: String? = nil) -> MenuBarLayout {
-        MenuBarLayout(icons: [.both(provider, group: group, percent: .highest)])
+    static func classic(_ provider: ProviderID, accountID: String? = nil, group: String? = nil) -> MenuBarLayout {
+        MenuBarLayout(icons: [.both(provider, accountID: accountID, group: group, percent: .highest)])
     }
 
     /// Two layouts are presets of the same kind when they match after their groups are dropped, so a preset keeps
@@ -118,10 +120,27 @@ nonisolated extension MenuBarLayout {
 
     /// The presets on offer for these tracked providers, ordered as the menu bar shows them now, keeping the
     /// groups this layout picked.
-    func presets(tracked: [ProviderID]) -> [(preset: MenuBarPreset, layout: MenuBarLayout)] {
+    func presets(tracked: [ProviderID], accounts: [ProviderID: [ProviderAccount]] = [:]) -> [(preset: MenuBarPreset, layout: MenuBarLayout)] {
         let providers = ordered(tracked)
         var groups: [ProviderID: String] = [:]
         for ring in icons.flatMap(\.rings) where groups[ring.provider] == nil { groups[ring.provider] = ring.group }
+
+        // If only one provider is enabled, but it has multiple accounts, Duo and Side by Side compare its accounts.
+        if providers.count == 1, let sole = providers.first, let list = accounts[sole], list.count > 1 {
+            let group = groups[sole]
+            let first = list[0].id
+            let second = list[1].id
+            let classic = MenuBarLayout.classic(sole, accountID: nil, group: group)
+            let duo = MenuBarLayout(icons: [MenuBarIcon(
+                outer: RingSource(provider: sole, window: .long, accountID: first, group: group),
+                inner: RingSource(provider: sole, window: .long, accountID: second, group: group),
+                percent: .both)])
+            let side = MenuBarLayout(icons: list.prefix(Self.maxIcons).map {
+                .both(sole, accountID: $0.id, group: group, percent: .off)
+            })
+            return [(.classic, classic), (.duo, duo), (.sideBySide, side)]
+        }
+
         return MenuBarPreset.allCases.compactMap { preset in
             Self.preset(preset, providers: providers, groups: groups).map { (preset, $0) }
         }
@@ -161,9 +180,9 @@ nonisolated extension MenuBarLayout {
 }
 
 nonisolated extension MenuBarIcon {
-    static func both(_ provider: ProviderID, group: String? = nil, percent: IconPercent) -> MenuBarIcon {
-        MenuBarIcon(outer: RingSource(provider: provider, window: .long, group: group),
-                    inner: RingSource(provider: provider, window: .session, group: group), percent: percent)
+    static func both(_ provider: ProviderID, accountID: String? = nil, group: String? = nil, percent: IconPercent) -> MenuBarIcon {
+        MenuBarIcon(outer: RingSource(provider: provider, window: .long, accountID: accountID, group: group),
+                    inner: RingSource(provider: provider, window: .session, accountID: accountID, group: group), percent: percent)
     }
 }
 
@@ -177,7 +196,7 @@ nonisolated extension MenuBarIcon {
         }
     }
 
-    /// Points a ring at another provider, back on the group closest to its limit.
+    /// Points a ring at another provider, back on the account and group closest to their limits.
     mutating func setProvider(_ provider: ProviderID, slot: RingSlot) {
         switch slot {
         case .outer: outer = RingSource(provider: provider, window: outer.window)
@@ -189,6 +208,13 @@ nonisolated extension MenuBarIcon {
         switch slot {
         case .outer: outer.window = window
         case .inner: inner?.window = window
+        }
+    }
+
+    mutating func setAccount(_ accountID: String?, slot: RingSlot) {
+        switch slot {
+        case .outer: outer.accountID = accountID
+        case .inner: inner?.accountID = accountID
         }
     }
 
@@ -205,15 +231,21 @@ nonisolated extension MenuBarIcon {
         setProvider(provider, slot: .inner)
     }
 
+    mutating func setAccount(_ accountID: String?) {
+        setAccount(accountID, slot: .outer)
+        setAccount(accountID, slot: .inner)
+    }
+
     mutating func setGroup(_ group: String?) {
         setGroup(group, slot: .outer)
         setGroup(group, slot: .inner)
     }
 
-    /// Nil when the rings don't make one of the spans: a ring on the closest window, or rings of two providers.
+    /// Nil when the rings don't make one of the spans: a ring on the closest window, or rings of two providers/accounts.
     var span: IconSpan? {
         if let inner {
-            return outer.window == .long && inner.window == .session && inner.provider == outer.provider ? .both : nil
+            return outer.window == .long && inner.window == .session
+                && inner.provider == outer.provider && inner.accountID == outer.accountID ? .both : nil
         }
         return switch outer.window {
         case .session: .session
@@ -222,13 +254,13 @@ nonisolated extension MenuBarIcon {
         }
     }
 
-    /// Redraws the icon as `span` of the outer ring's provider and group.
+    /// Redraws the icon as `span` of the outer ring's provider, account and group.
     mutating func setSpan(_ span: IconSpan) {
-        let (provider, group) = (outer.provider, outer.group)
+        let (provider, accountID, group) = (outer.provider, outer.accountID, outer.group)
         switch span {
-        case .session: outer = RingSource(provider: provider, window: .session, group: group); inner = nil
-        case .week: outer = RingSource(provider: provider, window: .long, group: group); inner = nil
-        case .both: self = .both(provider, group: group, percent: percent)
+        case .session: outer = RingSource(provider: provider, window: .session, accountID: accountID, group: group); inner = nil
+        case .week: outer = RingSource(provider: provider, window: .long, accountID: accountID, group: group); inner = nil
+        case .both: self = .both(provider, accountID: accountID, group: group, percent: percent)
         }
         fitPercent()
     }
@@ -236,7 +268,8 @@ nonisolated extension MenuBarIcon {
     /// A second ring inside a single one, on the provider's other window.
     mutating func addInnerRing() {
         guard inner == nil else { return }
-        inner = RingSource(provider: outer.provider, window: outer.window == .session ? .long : .session, group: outer.group)
+        inner = RingSource(provider: outer.provider, window: outer.window == .session ? .long : .session,
+                           accountID: outer.accountID, group: outer.group)
     }
 
     /// Takes one of two rings away; the inner one moves out when the outer goes.
@@ -258,17 +291,30 @@ nonisolated extension MenuBarLayout {
     var canAdd: Bool { (icons.count == 1 && icons[0].inner == nil) || icons.count < Self.maxIcons }
 
     /// One ring more: inside the only icon while it's a single ring, otherwise a new icon for the first tracked
-    /// provider the menu bar doesn't show yet. Returns the index of the icon that changed or was added.
+    /// provider (or unshown account) the menu bar doesn't show yet. Returns the index of the icon that changed or was added.
     @discardableResult
-    mutating func add(tracked: [ProviderID]) -> Int? {
+    mutating func add(tracked: [ProviderID], accounts: [ProviderID: [ProviderAccount]] = [:]) -> Int? {
         if icons.count == 1, icons[0].inner == nil {
             icons[0].addInnerRing()
             return 0
         }
         guard icons.count < Self.maxIcons, let fallback = icons.last?.outer.provider else { return nil }
         let shown = Set(icons.flatMap(\.rings).map(\.provider))
-        let provider = tracked.first { !shown.contains($0) } ?? fallback
-        icons.append(.both(provider, percent: .off))
+        if let provider = tracked.first(where: { !shown.contains($0) }) {
+            icons.append(.both(provider, percent: .off))
+            return icons.count - 1
+        }
+        // Every tracked provider is already shown: pick the first unshown account if any provider has multiple.
+        for provider in tracked {
+            let list = accounts[provider] ?? []
+            guard list.count > 1 else { continue }
+            let shownAccounts = Set(icons.flatMap(\.rings).filter { $0.provider == provider }.compactMap(\.accountID))
+            if let next = list.first(where: { !shownAccounts.contains($0.id) }) {
+                icons.append(.both(provider, accountID: next.id, percent: .off))
+                return icons.count - 1
+            }
+        }
+        icons.append(.both(fallback, percent: .off))
         return icons.count - 1
     }
 
@@ -288,6 +334,8 @@ nonisolated struct ResolvedRing: Hashable, Sendable {
     let window: UsageWindow?
     /// The reading is missing, failed, or older than `StatusIcon.staleAfter`.
     let dimmed: Bool
+    /// Set when the provider has multiple accounts so tooltips and VoiceOver name which account the ring reads.
+    var accountLabel: String? = nil
 }
 
 /// An icon as the menu bar draws it: the rings that have a window to show, and its percentage.
@@ -301,8 +349,10 @@ nonisolated struct ResolvedIcon: Hashable, Sendable {
 extension RingSource {
     /// Nil when the provider's reading has no such window (Muse Code reports no session): the ring is left out
     /// rather than drawn empty for good. A ring without a reading draws an empty track, dimmed.
-    func resolve(_ state: ProviderState?, now: Date) -> ResolvedRing? {
-        guard let state, let snapshot = state.snapshot else { return ResolvedRing(source: self, window: nil, dimmed: true) }
+    func resolve(_ state: ProviderState?, accountLabel: String? = nil, now: Date) -> ResolvedRing? {
+        guard let state, let snapshot = state.snapshot else {
+            return ResolvedRing(source: self, window: nil, dimmed: true, accountLabel: accountLabel)
+        }
         let reading = snapshot.current(at: now).menuBarReading(preferring: group)
         let shown: UsageWindow? = switch window {
         case .session: reading.sessionWindow
@@ -311,16 +361,26 @@ extension RingSource {
         }
         guard let shown else { return nil }
         let stale = now.timeIntervalSince(snapshot.fetchedAt) > StatusIcon.staleAfter
-        return ResolvedRing(source: self, window: shown, dimmed: stale || state.error != nil)
+        return ResolvedRing(source: self, window: shown, dimmed: stale || state.error != nil, accountLabel: accountLabel)
     }
 }
 
 extension MenuBarLayout {
     /// `state` returns nil for a provider that isn't tracked, so its rings draw empty rather than an old reading.
     func resolve(now: Date, state: (ProviderID) -> ProviderState?) -> [ResolvedIcon] {
+        resolve(now: now) { (state($0.provider), nil) }
+    }
+
+    /// Multi-account resolver: supplies both the `ProviderState` for a ring's provider/account and an optional
+    /// account label (only when that provider has multiple accounts).
+    func resolve(now: Date, stateForRing: (RingSource) -> (state: ProviderState?, accountLabel: String?)) -> [ResolvedIcon] {
         icons.map { icon in
-            let outer = icon.outer.resolve(state(icon.outer.provider), now: now)
-            let inner = icon.inner.flatMap { $0.resolve(state($0.provider), now: now) }
+            let outerInput = stateForRing(icon.outer)
+            let outer = icon.outer.resolve(outerInput.state, accountLabel: outerInput.accountLabel, now: now)
+            let inner = icon.inner.flatMap { ring -> ResolvedRing? in
+                let input = stateForRing(ring)
+                return ring.resolve(input.state, accountLabel: input.accountLabel, now: now)
+            }
             func percent(_ ring: ResolvedRing?) -> String? { ring?.window.map { "\(Int($0.percent.rounded()))%" } }
             let text: String? = switch icon.percent {
             case .off: nil

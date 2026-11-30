@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Plan limits from Anthropic's OAuth usage endpoint, using Claude Code's existing sign-in.
@@ -7,46 +8,81 @@ import Foundation
 /// it by running the local `/usage` command, which needs no model request.
 nonisolated enum ClaudeProvider {
     private static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
-    private static let keychainService = "Claude Code-credentials"
+    static let defaultKeychainService = "Claude Code-credentials"
 
     struct Credentials: Sendable {
         let accessToken: String
         let expiresAt: Date?
         let plan: String?
+        var email: String? = nil
 
         var isExpired: Bool { expiresAt.map { $0 < .now.addingTimeInterval(60) } ?? false }
     }
 
-    static func fetch() async throws -> ProviderSnapshot {
-        var credentials = try await loadCredentials()
-        if credentials.isExpired, await TokenRenewal.shared.renew() {
-            credentials = try await loadCredentials()
+    static func fetch(account: ProviderAccount = .default(for: .claude)) async throws -> ProviderSnapshot {
+        let configDir = account.profileDirectoryURL
+        var credentials = try await loadCredentials(configDir: configDir)
+        if credentials.isExpired, await TokenRenewal.shared.renew(accountID: account.id, configDir: configDir) {
+            credentials = try await loadCredentials(configDir: configDir)
         }
         do {
-            return try await fetchUsage(credentials)
+            return try await fetchUsage(credentials, accountID: account.id)
         } catch ProviderError.unauthorized(.claude) {
-            guard await TokenRenewal.shared.renew() else { throw ProviderError.unauthorized(.claude) }
-            return try await fetchUsage(try await loadCredentials())
+            guard await TokenRenewal.shared.renew(accountID: account.id, configDir: configDir) else {
+                throw ProviderError.unauthorized(.claude)
+            }
+            return try await fetchUsage(try await loadCredentials(configDir: configDir), accountID: account.id)
         } catch let error as URLError {
             // Offline: a renewal that just failed most likely failed for the same reason, so it shouldn't hold off
             // the next one, which would then show a working sign-in as expired.
-            await TokenRenewal.shared.forgetAttempt()
+            await TokenRenewal.shared.forgetAttempt(accountID: account.id)
             throw error
+        }
+    }
+
+    /// Launches Claude Code's browser OAuth flow scoped to `profileDirectory` via `CLAUDE_CONFIG_DIR`.
+    static func signIn(profileDirectory: URL) async throws {
+        try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        guard let claude = await Shell.which("claude") else {
+            throw ProviderError.commandNotFound(.claude, command: "claude")
+        }
+        let env = Shell.environment(forExecutable: claude, extra: [
+            "CLAUDE_CONFIG_DIR": profileDirectory.standardizedFileURL.path,
+        ])
+        let output = try await Shell.run(claude, ["auth", "login", "--claudeai"],
+                                         cwd: profileDirectory, environment: env, timeout: 300)
+        guard output.status == 0 else {
+            throw ProviderCLI.failure(.claude, command: "claude auth login", output: output)
         }
     }
 
     // MARK: Credentials
 
-    static func loadCredentials() async throws -> Credentials {
+    /// Claude Code derives a per-profile macOS Keychain service name by appending `-<sha256(nfcPath)[:8]>`
+    /// whenever `CLAUDE_CONFIG_DIR` is set.
+    static func keychainService(for configDir: URL?) -> String {
+        guard let configDir else { return defaultKeychainService }
+        let normalized = configDir.standardizedFileURL.path.precomposedStringWithCanonicalMapping
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        let suffix = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        return "\(defaultKeychainService)-\(suffix)"
+    }
+
+    static func loadCredentials(configDir: URL? = nil) async throws -> Credentials {
         // `/usr/bin/security` is on the item's access list (Claude Code writes it with that tool),
         // so reading through it avoids a Keychain prompt on every refresh.
-        if let output = try? await Shell.run("/usr/bin/security", ["find-generic-password", "-s", keychainService, "-w"]),
+        let service = keychainService(for: configDir)
+        let email = readAccountEmail(configDir: configDir)
+        if let output = try? await Shell.run("/usr/bin/security", ["find-generic-password", "-s", service, "-w"]),
            output.status == 0,
-           let credentials = parseCredentials(Data(output.stdout.utf8)) {
+           var credentials = parseCredentials(Data(output.stdout.utf8)) {
+            credentials.email = email
             return credentials
         }
-        for url in credentialsFileURLs() {
-            if let data = try? Data(contentsOf: url), let credentials = parseCredentials(data) {
+        let urls = configDir.map { [$0.appending(path: ".credentials.json")] } ?? credentialsFileURLs()
+        for url in urls {
+            if let data = try? Data(contentsOf: url), var credentials = parseCredentials(data) {
+                credentials.email = email
                 return credentials
             }
         }
@@ -64,6 +100,15 @@ nonisolated enum ClaudeProvider {
             return dirs.map { $0.appending(path: ".credentials.json") }
         }
         return [home.appending(path: ".claude/.credentials.json")]
+    }
+
+    /// Reads the locally stored `oauthAccount.emailAddress` from `.claude.json` when available.
+    private static func readAccountEmail(configDir: URL?) -> String? {
+        let url = configDir?.appending(path: ".claude.json") ?? URL.homeDirectory.appending(path: ".claude.json")
+        guard let data = try? Data(contentsOf: url), let json = try? JSON(data: data),
+              let email = json["oauthAccount"]["emailAddress"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !email.isEmpty else { return nil }
+        return email
     }
 
     private static func parseCredentials(_ data: Data) -> Credentials? {
@@ -85,13 +130,16 @@ nonisolated enum ClaudeProvider {
 
     // MARK: Usage
 
-    private static func fetchUsage(_ credentials: Credentials) async throws -> ProviderSnapshot {
+    private static func fetchUsage(_ credentials: Credentials, accountID: String) async throws -> ProviderSnapshot {
         let json = try await HTTP.get(usageURL, headers: [
             "Authorization": "Bearer \(credentials.accessToken)",
             "anthropic-beta": "oauth-2025-04-20",
             "User-Agent": "GlassUsage/1.0",
         ], provider: .claude)
-        return try parseUsage(json, plan: credentials.plan, fetchedAt: .now)
+        var snapshot = try parseUsage(json, plan: credentials.plan, fetchedAt: .now)
+        snapshot.accountID = accountID
+        snapshot.accountEmail = credentials.email
+        return snapshot
     }
 
     static func parseUsage(_ json: JSON, plan: String?, fetchedAt: Date) throws -> ProviderSnapshot {
@@ -114,37 +162,35 @@ nonisolated enum ClaudeProvider {
     }
 }
 
-/// Serializes and rate-limits delegated token renewal through the Claude Code CLI.
+/// Serializes and rate-limits delegated token renewal through the Claude Code CLI, per account.
 actor TokenRenewal {
     static let shared = TokenRenewal()
-    private var lastAttempt: Date?
-    private var inFlight: Task<Bool, Never>?
+    private var lastAttempt: [String: Date] = [:]
+    private var inFlight: [String: Task<Bool, Never>] = [:]
 
-    func renew() async -> Bool {
-        if let inFlight { return await inFlight.value }
-        if let lastAttempt, Date.now.timeIntervalSince(lastAttempt) < 5 * 60 { return false }
-        lastAttempt = .now
-        let task = Task { await Self.runClaudeUsageCommand() }
-        inFlight = task
+    func renew(accountID: String = ProviderAccount.defaultID(for: .claude), configDir: URL? = nil) async -> Bool {
+        if let existing = inFlight[accountID] { return await existing.value }
+        if let last = lastAttempt[accountID], Date.now.timeIntervalSince(last) < 5 * 60 { return false }
+        lastAttempt[accountID] = .now
+        let task = Task { await Self.runClaudeUsageCommand(configDir: configDir) }
+        inFlight[accountID] = task
         let result = await task.value
-        inFlight = nil
+        inFlight[accountID] = nil
         return result
     }
 
-    func forgetAttempt() {
-        if inFlight == nil { lastAttempt = nil }
+    func forgetAttempt(accountID: String = ProviderAccount.defaultID(for: .claude)) {
+        if inFlight[accountID] == nil { lastAttempt[accountID] = nil }
     }
 
-    private static func runClaudeUsageCommand() async -> Bool {
+    private static func runClaudeUsageCommand(configDir: URL?) async -> Bool {
         guard let claude = await Shell.which("claude") else { return false }
         let probeDir = AppPaths.supportDirectory.appending(path: "claude-probe", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true)
 
-        // The CLI is usually a Node script; make its interpreter resolvable.
-        var environment = ProcessInfo.processInfo.environment
-        let binDir = URL(fileURLWithPath: claude).deletingLastPathComponent().path
-        environment["PATH"] = [binDir, "/opt/homebrew/bin", "/usr/local/bin", environment["PATH"] ?? "/usr/bin:/bin"]
-            .joined(separator: ":")
+        var extra: [String: String] = [:]
+        if let configDir { extra["CLAUDE_CONFIG_DIR"] = configDir.standardizedFileURL.path }
+        let environment = Shell.environment(forExecutable: claude, extra: extra)
 
         let output = try? await Shell.run(claude, ["-p", "/usage"], cwd: probeDir, environment: environment, timeout: 45)
         return output?.status == 0

@@ -87,6 +87,12 @@ nonisolated struct ProviderSnapshot: Codable, Hashable, Sendable {
     /// Windows shortest first (session, weekly, monthly); grouped windows keep the provider's group order.
     let windows: [UsageWindow]
     let fetchedAt: Date
+    /// Account this reading belongs to; nil on snapshots saved before multi-account support (treated as the default account).
+    var accountID: String? = nil
+    /// Email or handle read locally from the account's credentials, when available.
+    var accountEmail: String? = nil
+
+    var resolvedAccountID: String { accountID ?? ProviderAccount.defaultID(for: provider) }
 
     /// The window closest to blocking the user.
     var mostConstrained: UsageWindow? { windows.max { $0.percent < $1.percent } }
@@ -111,7 +117,7 @@ nonisolated struct ProviderSnapshot: Codable, Hashable, Sendable {
     func menuBarReading(preferring group: String?) -> ProviderSnapshot {
         guard let shown = shownGroup(preferring: group) else { return self }
         return ProviderSnapshot(provider: provider, plan: plan, windows: windows.filter { $0.group == shown },
-                                fetchedAt: fetchedAt)
+                                fetchedAt: fetchedAt, accountID: accountID, accountEmail: accountEmail)
     }
 
     /// The session window (shorter than a day), if the provider reported one. Of a `menuBarReading`, since
@@ -131,7 +137,8 @@ nonisolated struct ProviderSnapshot: Codable, Hashable, Sendable {
                               duration: window.duration, group: window.group)
                 : window
         }
-        return ProviderSnapshot(provider: provider, plan: plan, windows: windows, fetchedAt: fetchedAt)
+        return ProviderSnapshot(provider: provider, plan: plan, windows: windows, fetchedAt: fetchedAt,
+                                accountID: accountID, accountEmail: accountEmail)
     }
 
     /// The earliest reset still ahead of `now`, when a fresh reading is worth fetching.

@@ -12,8 +12,10 @@ nonisolated enum CodexProvider {
 
     static var authFileURL: URL { codexHome.appending(path: "auth.json") }
 
-    static func fetch() async throws -> ProviderSnapshot {
-        guard let data = try? Data(contentsOf: authFileURL), let auth = try? JSON(data: data) else {
+    static func fetch(account: ProviderAccount = .default(for: .codex)) async throws -> ProviderSnapshot {
+        let home = account.profileDirectoryURL ?? codexHome
+        let authURL = home.appending(path: "auth.json")
+        guard let data = try? Data(contentsOf: authURL), let auth = try? JSON(data: data) else {
             throw ProviderError.notSignedIn(.codex)
         }
         guard let token = auth["tokens"]["access_token"].string, !token.isEmpty else {
@@ -24,16 +26,48 @@ nonisolated enum CodexProvider {
             "Authorization": "Bearer \(token)",
             "User-Agent": "codex_cli_rs",
         ]
-        if let account = auth["tokens"]["account_id"].string { headers["ChatGPT-Account-Id"] = account }
+        if let accountID = auth["tokens"]["account_id"].string { headers["ChatGPT-Account-Id"] = accountID }
 
-        let json = try await HTTP.get(usageURL(), headers: headers, provider: .codex)
-        return try parseUsage(json, fetchedAt: .now)
+        let json = try await HTTP.get(usageURL(in: home), headers: headers, provider: .codex)
+        var snapshot = try parseUsage(json, fetchedAt: .now)
+        snapshot.accountID = account.id
+        snapshot.accountEmail = jwtEmail(auth["tokens"]["id_token"].string)
+        return snapshot
+    }
+
+    /// Launches Codex CLI's browser OAuth flow scoped to `profileDirectory` via `CODEX_HOME`.
+    static func signIn(profileDirectory: URL) async throws {
+        try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        guard let codex = await Shell.which("codex") else {
+            throw ProviderError.commandNotFound(.codex, command: "codex")
+        }
+        let env = Shell.environment(forExecutable: codex, extra: [
+            "CODEX_HOME": profileDirectory.standardizedFileURL.path,
+        ])
+        let output = try await Shell.run(codex, ["login"], cwd: profileDirectory, environment: env, timeout: 300)
+        guard output.status == 0 else {
+            throw ProviderCLI.failure(.codex, command: "codex login", output: output)
+        }
+    }
+
+    /// Reads the `email` claim from a JWT payload locally, without verifying or sending anything.
+    static func jwtEmail(_ jwt: String?) -> String? {
+        guard let jwt else { return nil }
+        let parts = jwt.split(separator: ".")
+        guard parts.count >= 2 else { return nil }
+        var base64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder != 0 { base64 += String(repeating: "=", count: 4 - remainder) }
+        guard let data = Data(base64Encoded: base64), let json = try? JSON(data: data),
+              let email = json["email"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !email.isEmpty else { return nil }
+        return email
     }
 
     /// Honors `chatgpt_base_url` in config.toml, like the CLI.
-    private static func usageURL() -> URL {
+    private static func usageURL(in home: URL) -> URL {
         var base = defaultBaseURL
-        if let config = try? String(contentsOf: codexHome.appending(path: "config.toml"), encoding: .utf8) {
+        if let config = try? String(contentsOf: home.appending(path: "config.toml"), encoding: .utf8) {
             for line in config.split(separator: "\n") {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 guard !trimmed.hasPrefix("#"), trimmed.hasPrefix("chatgpt_base_url") else { continue }
