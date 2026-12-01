@@ -143,6 +143,7 @@ nonisolated enum ProfileDiscovery {
             .antigravity: [
                 home.appending(path: ".gemini").standardizedFileURL.path,
                 home.appending(path: ".gemini/antigravity-cli").standardizedFileURL.path,
+                home.appending(path: ".gemini/antigravity-acp").standardizedFileURL.path,
             ],
             .muse: [
                 home.appending(path: ".config/muse").standardizedFileURL.path,
