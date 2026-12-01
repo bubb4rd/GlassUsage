@@ -9,10 +9,12 @@ nonisolated enum ProjectIcons {
     static func candidates(in folder: URL) -> [URL] {
         var found: [(url: URL, rank: Int, depth: Int)] = []
         var queue: [(URL, Int)] = [(folder, 0)]
+        var head = 0
         var visited = 0
         let fileManager = FileManager.default
-        while !queue.isEmpty, visited < maxDirectories {
-            let (directory, depth) = queue.removeFirst()
+        while head < queue.count, visited < maxDirectories {
+            let (directory, depth) = queue[head]
+            head += 1
             visited += 1
             guard let entries = try? fileManager.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
@@ -96,11 +98,18 @@ nonisolated enum ProjectIcons {
         return URL(filePath: normalized, directoryHint: .isDirectory).appending(path: favicon).standardizedFileURL
     }
 
+    private static let defaultHomePath = URL.homeDirectory.path
+    private static let guardedSubpaths = ["Documents", "Desktop", "Downloads", "Library/Mobile Documents", "Library/CloudStorage"]
+    private static let defaultGuarded: [(exact: String, prefix: String)] =
+        (guardedSubpaths.map { "\(defaultHomePath)/\($0)" } + ["/Volumes"]).map { ($0, $0 + "/") }
+
     /// Inside a folder macOS guards with a permission prompt: Documents, Desktop, Downloads, iCloud Drive,
     /// cloud storage (Dropbox, Google Drive) and external or network volumes.
     static func isProtected(_ path: String, home: String = URL.homeDirectory.path) -> Bool {
-        let guarded = ["Documents", "Desktop", "Downloads", "Library/Mobile Documents", "Library/CloudStorage"]
-            .map { "\(home)/\($0)" } + ["/Volumes"]
+        if home == defaultHomePath {
+            return defaultGuarded.contains { path == $0.exact || path.hasPrefix($0.prefix) }
+        }
+        let guarded = guardedSubpaths.map { "\(home)/\($0)" } + ["/Volumes"]
         return guarded.contains { path == $0 || path.hasPrefix($0 + "/") }
     }
 

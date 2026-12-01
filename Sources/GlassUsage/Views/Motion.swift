@@ -132,12 +132,17 @@ private struct EdgeFades: ViewModifier, Animatable {
 
     private static let width: CGFloat = 12
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content.mask {
-            HStack(spacing: 0) {
-                edge(.leading, strength: offset / Self.width)
-                Rectangle()
-                edge(.trailing, strength: (overflow - offset) / Self.width)
+        if overflow <= 0 && offset <= 0 {
+            content
+        } else {
+            content.mask {
+                HStack(spacing: 0) {
+                    edge(.leading, strength: offset / Self.width)
+                    Rectangle()
+                    edge(.trailing, strength: (overflow - offset) / Self.width)
+                }
             }
         }
     }

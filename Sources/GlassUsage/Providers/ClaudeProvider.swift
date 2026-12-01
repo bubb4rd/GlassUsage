@@ -21,17 +21,27 @@ nonisolated enum ClaudeProvider {
 
     static func fetch(account: ProviderAccount = .default(for: .claude)) async throws -> ProviderSnapshot {
         let configDir = account.profileDirectoryURL
-        var credentials = try await loadCredentials(configDir: configDir)
-        if credentials.isExpired, await TokenRenewal.shared.renew(accountID: account.id, configDir: configDir) {
-            credentials = try await loadCredentials(configDir: configDir)
+        var credentials = try await CredentialCache.shared.credentials(for: account.id, configDir: configDir)
+        if credentials.isExpired {
+            await CredentialCache.shared.invalidate(accountID: account.id)
+            if await TokenRenewal.shared.renew(accountID: account.id, configDir: configDir) {
+                credentials = try await CredentialCache.shared.credentials(for: account.id, configDir: configDir, forceReload: true)
+            }
         }
         do {
             return try await fetchUsage(credentials, accountID: account.id)
         } catch ProviderError.unauthorized(.claude) {
+            await CredentialCache.shared.invalidate(accountID: account.id)
+            // First try reloading directly in case Claude Code already rotated the token externally.
+            let reloaded = try? await CredentialCache.shared.credentials(for: account.id, configDir: configDir, forceReload: true)
+            if let reloaded, reloaded.accessToken != credentials.accessToken {
+                return try await fetchUsage(reloaded, accountID: account.id)
+            }
             guard await TokenRenewal.shared.renew(accountID: account.id, configDir: configDir) else {
                 throw ProviderError.unauthorized(.claude)
             }
-            return try await fetchUsage(try await loadCredentials(configDir: configDir), accountID: account.id)
+            let renewed = try await CredentialCache.shared.credentials(for: account.id, configDir: configDir, forceReload: true)
+            return try await fetchUsage(renewed, accountID: account.id)
         } catch let error as URLError {
             // Offline: a renewal that just failed most likely failed for the same reason, so it shouldn't hold off
             // the next one, which would then show a working sign-in as expired.
@@ -54,6 +64,7 @@ nonisolated enum ClaudeProvider {
         guard output.status == 0 else {
             throw ProviderCLI.failure(.claude, command: "claude auth login", output: output)
         }
+        await CredentialCache.shared.invalidateAll()
     }
 
     // MARK: Credentials
@@ -196,3 +207,42 @@ actor TokenRenewal {
         return output?.status == 0
     }
 }
+
+/// Caches Claude OAuth credentials in memory so routine usage polls do not spawn `/usr/bin/security`
+/// on every refresh. Entries expire automatically before the access token expires or after 15 minutes,
+/// and are invalidated immediately on HTTP 401 or sign-in.
+private actor CredentialCache {
+    static let shared = CredentialCache()
+    private static let maxTTL: TimeInterval = 15 * 60
+
+    private struct Entry {
+        let credentials: ClaudeProvider.Credentials
+        let configDirPath: String?
+        let cachedAt: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    func credentials(for accountID: String, configDir: URL?, forceReload: Bool = false) async throws -> ClaudeProvider.Credentials {
+        let dirPath = configDir?.standardizedFileURL.path
+        if !forceReload,
+           let entry = entries[accountID],
+           entry.configDirPath == dirPath,
+           !entry.credentials.isExpired,
+           Date.now.timeIntervalSince(entry.cachedAt) < Self.maxTTL {
+            return entry.credentials
+        }
+        let loaded = try await ClaudeProvider.loadCredentials(configDir: configDir)
+        entries[accountID] = Entry(credentials: loaded, configDirPath: dirPath, cachedAt: .now)
+        return loaded
+    }
+
+    func invalidate(accountID: String) {
+        entries.removeValue(forKey: accountID)
+    }
+
+    func invalidateAll() {
+        entries.removeAll()
+    }
+}
+

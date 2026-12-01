@@ -119,9 +119,11 @@ enum Theme {
             }
             let clamped = min(max(fraction, 0.01), 0.94)
             let samples = 16
-            var stops = (0...samples).map { step -> Gradient.Stop in
+            var stops: [Gradient.Stop] = []
+            stops.reserveCapacity(samples + 4)
+            for step in 0...samples {
                 let u = Double(step) / Double(samples)
-                return .init(color: color(from: start, to: end, at: u, power: power), location: u * clamped)
+                stops.append(.init(color: color(from: start, to: end, at: u, power: power), location: u * clamped))
             }
             let endHold = min(clamped + 0.03, 0.97)
             let seamStart = min(endHold + 0.01, 0.98)
@@ -150,8 +152,10 @@ enum Theme {
             NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
                     blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
         }
+        let lightColor = nsColor(light)
+        let darkColor = nsColor(dark)
         return NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? nsColor(dark) : nsColor(light)
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? darkColor : lightColor
         }
     }
 }

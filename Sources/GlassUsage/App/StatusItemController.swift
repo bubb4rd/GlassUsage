@@ -15,6 +15,7 @@ final class StatusItemController: NSObject {
     private var keyMonitor: Any?
     private var hoverTracker: HoverTracker?
     private var hoverOpenTask: Task<Void, Never>?
+    private var deferredRefreshTask: Task<Void, Never>?
     private var leaveWatch: Timer?
     private var pointerLeftAt: CFTimeInterval?
     /// The countdown starts only once the pointer has been near the panel, so a panel opened without it
@@ -24,6 +25,8 @@ final class StatusItemController: NSObject {
     /// since it was most likely aimed at opening it.
     private var openedByHover = false
     private var anchor = NSPoint.zero
+    private var lastRenderedIcons: [ResolvedIcon]?
+    private var lastRenderedDescription: [String] = []
 
     private let updater: Updater
 
@@ -77,12 +80,19 @@ final class StatusItemController: NSObject {
     private func updateButton() {
         guard let button = statusItem.button else { return }
         let icons = store.menuBarIcons()
-        button.image = StatusIcon.image(icons)
-        let description = StatusIcon.description(icons)
-        button.setAccessibilityLabel("GlassUsage: " + description.joined(separator: "; "))
-        button.toolTip = panel.isPresented ? nil : description.joined(separator: "\n")
-        // The menu bar lays the item out after its image changes.
-        DispatchQueue.main.async { [weak self] in self?.checkItemFits() }
+        if icons != lastRenderedIcons {
+            lastRenderedIcons = icons
+            let description = StatusIcon.description(icons)
+            lastRenderedDescription = description
+            button.image = StatusIcon.image(icons)
+            button.setAccessibilityLabel("GlassUsage: " + description.joined(separator: "; "))
+            // The menu bar lays the item out after its image changes.
+            DispatchQueue.main.async { [weak self] in self?.checkItemFits() }
+        }
+        let nextTooltip = panel.isPresented ? nil : lastRenderedDescription.joined(separator: "\n")
+        if button.toolTip != nextTooltip {
+            button.toolTip = nextTooltip
+        }
     }
 
     /// Whether macOS shows the item: one that doesn't fit is either not drawn or left under the notch.
@@ -216,12 +226,19 @@ final class StatusItemController: NSObject {
         panelModel.showingSettings = settings
         layoutPanel(size: panel.idealContentSize())
 
-        store.refreshIfStale()
         // Hover can open it mid-typing; keystrokes stay with the app being typed in until a click on the panel or icon.
         panel.present(takeFocus: !byHover)
         panelModel.revealed = true
         statusItem.button?.highlight(true)
         statusItem.button?.toolTip = nil
+
+        // Defer stale refreshes until after the 0.36s unroll finishes so Frame 1 has zero main-thread/IO contention.
+        deferredRefreshTask?.cancel()
+        deferredRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(380))
+            guard !Task.isCancelled else { return }
+            self?.store.refreshIfStale()
+        }
 
         startLeaveWatch()
         removeMonitors()
@@ -255,6 +272,8 @@ final class StatusItemController: NSObject {
     }
 
     private func hidePanel() {
+        deferredRefreshTask?.cancel()
+        deferredRefreshTask = nil
         guard panel.isPresented else { return }
         panelModel.revealed = false
         stopLeaveWatch()

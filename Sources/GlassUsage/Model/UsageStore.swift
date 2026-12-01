@@ -10,6 +10,7 @@ final class UsageStore {
     private(set) var lastRefresh: Date?
     /// Token and spend reports from local agent logs.
     private(set) var localReports: [ProviderID: LocalUsageReport] = [:]
+    private(set) var localReportsVersion = 0
     private(set) var isScanningLogs = false
     /// Accounts whose CLI sign-in flow is currently open in the browser/Terminal.
     private(set) var signingInAccountIDs: Set<String> = []
@@ -26,29 +27,35 @@ final class UsageStore {
     @ObservationIgnored private var signInTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let pathQueue = DispatchQueue(label: "glassusage.network", qos: .utility)
     @ObservationIgnored private var isOnline: Bool?
+    @ObservationIgnored private var summaryCache: (
+        version: Int, providers: [ProviderID], range: SpendRange, unit: SpendUnit, cachedAt: Date, summary: SpendSummary
+    )?
     private static let snapshotsKey = "lastSnapshots"
 
     init(settings: AppSettings) {
         self.settings = settings
         restoreSnapshots()
-        rescanWhenFolderAccessChanges()
+        observeScanTriggers()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             // Readings from before the sleep are stale; give the network a moment to come back first.
             MainActor.assumeIsolated { self?.start(after: .seconds(5)) }
         }
         // Waking often beats the network back by more than those 5 s; refresh again once it's up, rather than
-        // leaving the failed readings until the next interval.
+        // leaving the failed readings until the next interval. Run the monitor off the main queue and only hop
+        // to MainActor on actual status transitions.
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            MainActor.assumeIsolated {
+            let online = path.status == .satisfied
+            Task { @MainActor [weak self] in
                 guard let self else { return }
-                let online = path.status == .satisfied
-                defer { self.isOnline = online }
-                if online, self.isOnline == false { self.start(after: .seconds(2)) }
+                let wasOffline = self.isOnline == false
+                self.isOnline = online
+                if online, wasOffline { self.start(after: .seconds(2)) }
             }
         }
-        pathMonitor.start(queue: .main)
+        pathMonitor.start(queue: pathQueue)
     }
 
     func state(forAccount accountID: String) -> ProviderState {
@@ -59,14 +66,40 @@ final class UsageStore {
         state(forAccount: settings.activeAccount(for: provider).id)
     }
 
-    /// Turning on `readProtectedFolders` can merge projects in Documents into their repositories; show that now
-    /// rather than at the next refresh. `scanLocalLogs` rereads the setting, so a change mid-scan isn't lost.
-    private func rescanWhenFolderAccessChanges() {
-        withObservationTracking { _ = settings.readProtectedFolders } onChange: { [weak self] in
+    /// Memoized `SpendSummary` for the current `localReports`, invalidated only when reports change,
+    /// inputs change, or the calendar day rolls over.
+    func spendSummary(providers: [ProviderID], range: SpendRange, unit: SpendUnit) -> SpendSummary {
+        let version = localReportsVersion
+        if let cache = summaryCache,
+           cache.version == version,
+           cache.providers == providers,
+           cache.range == range,
+           cache.unit == unit,
+           Calendar.current.isDateInToday(cache.cachedAt) {
+            return cache.summary
+        }
+        let summary = SpendSummary(reports: providers.compactMap { localReports[$0] }, range: range, unit: unit)
+        summaryCache = (version, providers, range, unit, .now, summary)
+        return summary
+    }
+
+    /// Turning on `readProtectedFolders` can merge projects in Documents into their repositories, and turning on
+    /// `showSpend` needs logs immediately when they were skipped while Spend was hidden.
+    private func observeScanTriggers() {
+        let wasShowingSpend = settings.showSpend
+        let wasReadingProtected = settings.readProtectedFolders
+        withObservationTracking {
+            _ = settings.readProtectedFolders
+            _ = settings.showSpend
+        } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.rescanWhenFolderAccessChanges()
-                await self.scanLocalLogs()
+                let nowShowingSpend = self.settings.showSpend
+                let nowReadingProtected = self.settings.readProtectedFolders
+                self.observeScanTriggers()
+                if nowShowingSpend && (!wasShowingSpend || nowReadingProtected != wasReadingProtected) {
+                    await self.scanLocalLogs()
+                }
             }
         }
     }
@@ -138,8 +171,10 @@ final class UsageStore {
             isRefreshing = false
             lastRefresh = .now
         }
-        // Log scanning is independent of the network; don't make the gauges wait for it.
-        Task { await scanLocalLogs() }
+        // Log scanning is independent of the network; skip it entirely while Spend is turned off.
+        if settings.showSpend {
+            Task { await scanLocalLogs() }
+        }
         let now = Date.now
         let accounts = settings.enabledAccounts
         await withTaskGroup(of: (ProviderAccount, Result<ProviderSnapshot, ProviderError>).self) { group in
@@ -229,7 +264,7 @@ final class UsageStore {
         settings.addAccount(account)
         Task {
             await refresh(account: account)
-            await scanLocalLogs()
+            if settings.showSpend { await scanLocalLogs() }
         }
         return account
     }
@@ -250,7 +285,7 @@ final class UsageStore {
             case .success:
                 self.signInErrors[account.id] = nil
                 await self.refresh(account: account)
-                await self.scanLocalLogs()
+                if self.settings.showSpend { await self.scanLocalLogs() }
             case .failure(let error):
                 self.signInErrors[account.id] = error.errorDescription ?? error.localizedDescription
             }
@@ -271,10 +306,14 @@ final class UsageStore {
         backoff[account.id] = nil
         alerts.clearPending(accountID: account.id)
         if account.isManaged, let dir = account.profileDirectoryURL {
-            try? FileManager.default.removeItem(at: dir)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: dir)
+            }
         }
         persistSnapshots()
-        Task { await scanLocalLogs() }
+        if settings.showSpend {
+            Task { await scanLocalLogs() }
+        }
     }
 
     func scanLocalLogs() async {
@@ -286,7 +325,19 @@ final class UsageStore {
         repeat {
             readProtected = settings.readProtectedFolders
             accounts = settings.enabledAccounts
-            localReports = await LocalUsageScanner.shared.scan(readProtectedFolders: readProtected, accounts: accounts)
+            let updated = await LocalUsageScanner.shared.scan(
+                readProtectedFolders: readProtected,
+                accounts: accounts,
+                onPricingRefresh: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.settings.showSpend else { return }
+                        await self.scanLocalLogs()
+                    }
+                })
+            if updated != localReports {
+                localReports = updated
+                localReportsVersion += 1
+            }
         } while readProtected != settings.readProtectedFolders || accounts != settings.enabledAccounts
     }
 

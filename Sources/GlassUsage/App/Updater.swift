@@ -20,8 +20,11 @@ final class Updater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
         super.init()
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
-        // Silent probe: fills `availableVersion` without showing any UI.
-        controller?.updater.checkForUpdateInformation()
+        // Silent probe: fills `availableVersion` without showing any UI, deferred past launch.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.controller?.updater.checkForUpdateInformation()
+        }
     }
 
     var automaticallyChecks: Bool {

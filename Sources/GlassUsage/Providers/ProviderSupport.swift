@@ -21,8 +21,101 @@ nonisolated struct JSON: @unchecked Sendable {
     /// ISO-8601 with any number of fractional digits (Anthropic sends microseconds).
     var isoDate: Date? {
         guard let string else { return nil }
+        if let parsed = Self.parseFastISO8601(string) { return parsed }
         let trimmed = string.replacing(/\.\d+/, with: "")
         return try? Date(trimmed, strategy: .iso8601)
+    }
+
+    /// Zero-allocation ASCII parser for standard ISO-8601 timestamps (`YYYY-MM-DD[T ]HH:MM:SS(.frac)?(Z|[+-]HH:?MM)`).
+    static func parseFastISO8601(_ string: String) -> Date? {
+        let bytes = string.utf8
+        let count = bytes.count
+        guard count >= 20 else { return nil }
+
+        var idx = bytes.startIndex
+        @inline(__always) func readByte() -> UInt8? {
+            guard idx < bytes.endIndex else { return nil }
+            let b = bytes[idx]
+            bytes.formIndex(after: &idx)
+            return b
+        }
+        @inline(__always) func readDigits(_ n: Int) -> Int? {
+            var value = 0
+            for _ in 0..<n {
+                guard let b = readByte(), b >= 0x30, b <= 0x39 else { return nil }
+                value = value * 10 + Int(b - 0x30)
+            }
+            return value
+        }
+
+        guard let year = readDigits(4),
+              readByte() == 0x2D, // '-'
+              let month = readDigits(2), month >= 1, month <= 12,
+              readByte() == 0x2D, // '-'
+              let day = readDigits(2), day >= 1,
+              let sep = readByte(), sep == 0x54 || sep == 0x74 || sep == 0x20, // 'T', 't', ' '
+              let hour = readDigits(2), hour <= 23,
+              readByte() == 0x3A, // ':'
+              let minute = readDigits(2), minute <= 59,
+              readByte() == 0x3A, // ':'
+              let second = readDigits(2), second <= 59
+        else { return nil }
+
+        // Validate day-of-month (including leap years).
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int = switch month {
+        case 2: isLeap ? 29 : 28
+        case 4, 6, 9, 11: 30
+        default: 31
+        }
+        guard day <= maxDay else { return nil }
+
+        guard var next = readByte() else { return nil }
+        // Skip optional fractional seconds (matching `replacing(/\.\d+/, with: "")`).
+        if next == 0x2E { // '.'
+            var sawDigit = false
+            while true {
+                guard let b = readByte() else { return nil }
+                if b >= 0x30 && b <= 0x39 {
+                    sawDigit = true
+                } else {
+                    next = b
+                    break
+                }
+            }
+            guard sawDigit else { return nil }
+        }
+
+        let tzOffsetSeconds: Int
+        if next == 0x5A || next == 0x7A { // 'Z' or 'z'
+            guard idx == bytes.endIndex else { return nil }
+            tzOffsetSeconds = 0
+        } else if next == 0x2B || next == 0x2D { // '+' or '-'
+            let sign = next == 0x2B ? 1 : -1
+            guard let tzHour = readDigits(2), tzHour <= 23 else { return nil }
+            let tzMinute: Int
+            if idx == bytes.endIndex {
+                tzMinute = 0
+            } else {
+                if bytes[idx] == 0x3A { bytes.formIndex(after: &idx) } // optional ':'
+                guard let m = readDigits(2), m <= 59, idx == bytes.endIndex else { return nil }
+                tzMinute = m
+            }
+            tzOffsetSeconds = sign * (tzHour * 3600 + tzMinute * 60)
+        } else {
+            return nil
+        }
+
+        // Howard Hinnant's civil-from-days formula (exact days since 1970-01-01).
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mp = month + (month > 2 ? -3 : 9)
+        let doy = (153 * mp + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        let timestamp = Double(days * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+        return Date(timeIntervalSince1970: timestamp)
     }
 }
 
@@ -110,11 +203,20 @@ nonisolated enum Shell {
         } onCancel: {
             if process.isRunning { process.terminate() }
         }
-        // The pipes close as the process exits, unless something it started still holds them: wait a second at most.
-        var waited = 0
-        while !(stdout.isAtEnd && stderr.isAtEnd), waited < 20 {
-            try? await Task.sleep(for: .milliseconds(50))
-            waited += 1
+        // The pipes close as the process exits, unless something it started still holds them: wake immediately
+        // on EOF and cap waiting at 1 second.
+        if !(stdout.isAtEnd && stderr.isAtEnd) {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    await stdout.waitForEOF()
+                    await stderr.waitForEOF()
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+                await group.next()
+                group.cancelAll()
+            }
         }
         return Output(status: process.terminationStatus, stdout: String(decoding: stdout.finish(), as: UTF8.self),
                       stderr: String(decoding: stderr.finish(), as: UTF8.self))
@@ -136,22 +238,60 @@ nonisolated enum Shell {
         private let lock = NSLock()
         private var data = Data()
         private var ended = false
+        private var waitCancelled = false
+        private var waiter: CheckedContinuation<Void, Never>?
 
         init() {
             pipe.fileHandleForReading.readabilityHandler = { [self] handle in
                 let chunk = handle.availableData
-                lock.withLock {
-                    if chunk.isEmpty { ended = true } else { data.append(chunk) }
+                let toResume: CheckedContinuation<Void, Never>? = lock.withLock {
+                    if chunk.isEmpty {
+                        ended = true
+                        let w = waiter
+                        waiter = nil
+                        return w
+                    } else {
+                        data.append(chunk)
+                        return nil
+                    }
                 }
                 if chunk.isEmpty { handle.readabilityHandler = nil }
+                toResume?.resume()
             }
         }
 
         var isAtEnd: Bool { lock.withLock { ended } }
 
+        func waitForEOF() async {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let resumeNow: Bool = lock.withLock {
+                        if ended || waitCancelled { return true }
+                        waiter = continuation
+                        return false
+                    }
+                    if resumeNow { continuation.resume() }
+                }
+            } onCancel: {
+                let toResume: CheckedContinuation<Void, Never>? = lock.withLock {
+                    waitCancelled = true
+                    let w = waiter
+                    waiter = nil
+                    return w
+                }
+                toResume?.resume()
+            }
+        }
+
         func finish() -> Data {
             pipe.fileHandleForReading.readabilityHandler = nil
-            return lock.withLock { data }
+            let (result, toResume): (Data, CheckedContinuation<Void, Never>?) = lock.withLock {
+                let w = waiter
+                waiter = nil
+                return (data, w)
+            }
+            toResume?.resume()
+            return result
         }
     }
 

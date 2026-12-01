@@ -67,13 +67,13 @@ nonisolated struct DayUsage: Identifiable, Hashable, Sendable {
     /// Keyed by project folder; "" collects usage from logs that don't record one.
     var byProject: [String: TokenSpend] = [:]
     var bySource: [LocalSource: TokenSpend] = [:]
+    var cost: Double = 0
+    var tokens: Int = 0
     var id: Date { day }
-    var cost: Double { byModel.values.reduce(0) { $0 + $1.cost } }
-    var tokens: Int { byModel.values.reduce(0) { $0 + $1.tokens.total } }
 }
 
 /// Token and API-equivalent spend for one provider, per calendar day.
-nonisolated struct LocalUsageReport: Sendable {
+nonisolated struct LocalUsageReport: Equatable, Sendable {
     let provider: ProviderID
     /// Oldest first, one per calendar day including empty days; the last one is today.
     let days: [DayUsage]
@@ -82,15 +82,40 @@ nonisolated struct LocalUsageReport: Sendable {
 
     static func build(provider: ProviderID, entries: [UsageEntry], pricing: PricingTable,
                       days dayCount: Int, now: Date, calendar: Calendar = .current) -> LocalUsageReport {
+        buildAll(providers: [provider], entries: entries, pricing: pricing, days: dayCount, now: now, calendar: calendar)[provider]!
+    }
+
+    /// Builds reports for all requested providers in a single pass over `entries`, sharing pricing lookups,
+    /// hoisted temporary-folder prefixes, and precomputed local day boundaries.
+    static func buildAll(providers: [ProviderID] = ProviderID.allCases, entries: [UsageEntry], pricing: PricingTable,
+                         days dayCount: Int, now: Date, calendar: Calendar = .current) -> [ProviderID: LocalUsageReport] {
         let today = calendar.startOfDay(for: now)
         let firstDay = calendar.date(byAdding: .day, value: -(dayCount - 1), to: today)!
-        var days: [Date: DayUsage] = [:]
-        var sources = Set<LocalSource>()
-        var hasUnpriced = false
+        let dayDates = (0..<dayCount).map { calendar.date(byAdding: .day, value: $0, to: firstDay)! }
+        let dayStarts = dayDates.map(\.timeIntervalSinceReferenceDate)
+        let endTime = calendar.date(byAdding: .day, value: 1, to: today)!.timeIntervalSinceReferenceDate
+        let firstTime = dayStarts[0]
+
+        // Hoist environment-derived prefixes once instead of reading ProcessInfo per entry.
+        let t3Scratch = AntigravityLogs.t3ScratchPath
+        let t3Attachments = AntigravityLogs.t3AttachmentsPath
+
+        struct Builder {
+            var days: [DayUsage]
+            var sources = Set<LocalSource>()
+            var hasUnpriced = false
+        }
+
+        let emptyDays = dayDates.map { DayUsage(day: $0) }
+        var builders: [ProviderID: Builder] = Dictionary(uniqueKeysWithValues: providers.map { ($0, Builder(days: emptyDays)) })
         // Matching a model id against the catalog scans every key, so do it once per model, not per entry.
         var prices: [String: ModelPrice?] = [:]
+        var tempCache: [String: Bool] = [:]
 
-        for entry in entries where entry.provider == provider && entry.at >= firstDay {
+        for entry in entries {
+            let t = entry.at.timeIntervalSinceReferenceDate
+            guard t >= firstTime, builders[entry.provider] != nil else { continue }
+
             let price: ModelPrice?
             if let known = prices[entry.model] {
                 price = known
@@ -99,26 +124,64 @@ nonisolated struct LocalUsageReport: Sendable {
                 prices[entry.model] = .some(price)
             }
             let cost = entry.recordedCost ?? price?.cost(tokens: entry.tokens, cacheWrite1h: entry.cacheWrite1h)
-            if cost == nil { hasUnpriced = true }
-            sources.insert(entry.source)
-            let day = calendar.startOfDay(for: entry.at)
-            var usage = days[day, default: DayUsage(day: day)].byModel[entry.model, default: ModelUsage(model: entry.model)]
-            usage.tokens += entry.tokens
-            if let cost { usage.cost += cost } else { usage.unpricedTokens += entry.tokens.total }
-            days[day, default: DayUsage(day: day)].byModel[entry.model] = usage
-            let project = entry.project.flatMap { ProjectNames.isTemporary($0) ? nil : $0 } ?? ""
-            days[day, default: DayUsage(day: day)].byProject[project, default: TokenSpend()].tokens += entry.tokens
-            days[day, default: DayUsage(day: day)].byProject[project, default: TokenSpend()].cost += cost ?? 0
-            days[day, default: DayUsage(day: day)].bySource[entry.source, default: TokenSpend()].tokens += entry.tokens
-            days[day, default: DayUsage(day: day)].bySource[entry.source, default: TokenSpend()].cost += cost ?? 0
+
+            builders[entry.provider]!.sources.insert(entry.source)
+            if cost == nil { builders[entry.provider]!.hasUnpriced = true }
+
+            guard t < endTime else { continue }
+            // Binary search for the local day index containing `t` (handles DST transitions accurately).
+            var lo = 0
+            var hi = dayCount - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1
+                if dayStarts[mid] <= t { lo = mid } else { hi = mid - 1 }
+            }
+
+            let project: String
+            if let raw = entry.project {
+                let isTemp: Bool
+                if let cached = tempCache[raw] {
+                    isTemp = cached
+                } else {
+                    isTemp = ProjectNames.isTemporary(raw, t3Scratch: t3Scratch, t3Attachments: t3Attachments)
+                    tempCache[raw] = isTemp
+                }
+                project = isTemp ? "" : raw
+            } else {
+                project = ""
+            }
+
+            let tokenTotal = entry.tokens.total
+            let resolvedCost = cost ?? 0
+
+            func add(to day: inout DayUsage) {
+                day.tokens += tokenTotal
+                day.cost += resolvedCost
+                day.byModel[entry.model, default: ModelUsage(model: entry.model)].tokens += entry.tokens
+                if let cost {
+                    day.byModel[entry.model, default: ModelUsage(model: entry.model)].cost += cost
+                } else {
+                    day.byModel[entry.model, default: ModelUsage(model: entry.model)].unpricedTokens += tokenTotal
+                }
+                day.byProject[project, default: TokenSpend()].tokens += entry.tokens
+                day.byProject[project, default: TokenSpend()].cost += resolvedCost
+                day.bySource[entry.source, default: TokenSpend()].tokens += entry.tokens
+                day.bySource[entry.source, default: TokenSpend()].cost += resolvedCost
+            }
+            add(to: &builders[entry.provider]!.days[lo])
         }
 
-        let allDays = (0..<dayCount).map { offset -> DayUsage in
-            let day = calendar.date(byAdding: .day, value: offset, to: firstDay)!
-            return days[day] ?? DayUsage(day: day)
+        var reports: [ProviderID: LocalUsageReport] = [:]
+        reports.reserveCapacity(providers.count)
+        for provider in providers {
+            let builder = builders[provider]!
+            reports[provider] = LocalUsageReport(
+                provider: provider,
+                days: builder.days,
+                sources: LocalSource.allCases.filter(builder.sources.contains),
+                hasUnpriced: builder.hasUnpriced)
         }
-        return LocalUsageReport(provider: provider, days: allDays,
-                                sources: LocalSource.allCases.filter(sources.contains), hasUnpriced: hasUnpriced)
+        return reports
     }
 }
 
@@ -146,16 +209,24 @@ nonisolated enum SpendUnit: String, CaseIterable, Sendable {
     var symbol: String { switch self { case .value: "dollarsign"; case .tokens: "number" } }
 }
 
-nonisolated struct ModelSpend: Identifiable, Sendable {
+nonisolated struct ModelSpend: Identifiable, Equatable, Sendable {
     let model: String
     let provider: ProviderID
+    let displayName: String
     var tokens = TokenCounts()
     var cost: Double = 0
     var id: String { "\(provider.rawValue):\(model)" }
-    var displayName: String { ModelNames.display(model) }
+
+    init(model: String, provider: ProviderID, tokens: TokenCounts = TokenCounts(), cost: Double = 0) {
+        self.model = model
+        self.provider = provider
+        self.displayName = ModelNames.display(model)
+        self.tokens = tokens
+        self.cost = cost
+    }
 }
 
-nonisolated struct ProjectSpend: Identifiable, Sendable {
+nonisolated struct ProjectSpend: Identifiable, Equatable, Sendable {
     /// Project folder; "" for Other: logs without a folder, temporary folders, and projects too small for a row.
     let path: String
     var tokens = TokenCounts()
@@ -165,26 +236,41 @@ nonisolated struct ProjectSpend: Identifiable, Sendable {
     var id: String { path }
 }
 
-nonisolated struct SourceSpend: Identifiable, Sendable {
+nonisolated struct SourceSpend: Identifiable, Equatable, Sendable {
     let source: LocalSource
     var tokens = TokenCounts()
     var cost: Double = 0
     var id: LocalSource { source }
 }
 
-nonisolated struct DaySpend: Identifiable, Sendable {
+nonisolated struct DaySpend: Identifiable, Equatable, Sendable {
     let day: Date
     var tokensByProvider: [ProviderID: Int] = [:]
     var costByProvider: [ProviderID: Double] = [:]
+    var tokens: Int = 0
+    var cost: Double = 0
     /// Inside the selected range (the chart shows a week of context for "Today").
     let inRange: Bool
+    /// Precomputed calendar/formatted labels so hover and chart redraws avoid Date formatting.
+    let isToday: Bool
+    let dayLabel: String
+    let shortDate: String
+    let weekdayNarrow: String
     var id: Date { day }
-    var tokens: Int { tokensByProvider.values.reduce(0, +) }
-    var cost: Double { costByProvider.values.reduce(0, +) }
+
+    init(day: Date, inRange: Bool, calendar: Calendar = .current) {
+        self.day = day
+        self.inRange = inRange
+        let isToday = calendar.isDateInToday(day)
+        self.isToday = isToday
+        self.dayLabel = isToday ? "Today" : day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+        self.shortDate = day.formatted(.dateTime.month(.abbreviated).day())
+        self.weekdayNarrow = day.formatted(.dateTime.weekday(.narrow))
+    }
 }
 
 /// Everything the spend sections show for one range, combined across providers.
-nonisolated struct SpendSummary: Sendable {
+nonisolated struct SpendSummary: Equatable, Sendable {
     let unit: SpendUnit
     var tokens = TokenCounts()
     var cost: Double = 0
@@ -200,6 +286,9 @@ nonisolated struct SpendSummary: Sendable {
     /// Providers with any usage in the chart, in fixed order.
     var providers: [ProviderID] = []
     var hasUnpriced = false
+    /// Precomputed so views don't scan `days` repeatedly.
+    var hasChartUsage = false
+    var hasChartCost = false
 
     static let projectRows = 5
     /// Smaller projects fold into Other, so one-off folders don't take a row.
@@ -208,10 +297,11 @@ nonisolated struct SpendSummary: Sendable {
     /// Dollars lead the lists: the unit is value and something in the range has a price.
     var leadsWithCost: Bool { unit == .value && cost > 0 }
     /// Dollars size the charts: the unit is value and some charted day has a price, even outside the range.
-    var chartsByCost: Bool { unit == .value && days.contains { $0.cost > 0 } }
+    var chartsByCost: Bool { unit == .value && hasChartCost }
 
     init(reports: [LocalUsageReport], range: SpendRange, unit: SpendUnit) {
         self.unit = unit
+        let calendar = Calendar.current
         let chartCount = max(range.dayCount, 7)
         var byDay: [Date: DaySpend] = [:]
         var models: [String: ModelSpend] = [:]
@@ -224,10 +314,12 @@ nonisolated struct SpendSummary: Sendable {
             let chartDays = report.days.suffix(chartCount)
             for (index, day) in chartDays.enumerated() {
                 let inRange = index >= chartDays.count - range.dayCount
-                var spend = byDay[day.day] ?? DaySpend(day: day.day, inRange: inRange)
+                var spend = byDay[day.day] ?? DaySpend(day: day.day, inRange: inRange, calendar: calendar)
                 if day.tokens > 0 {
                     spend.tokensByProvider[report.provider, default: 0] += day.tokens
                     spend.costByProvider[report.provider, default: 0] += day.cost
+                    spend.tokens += day.tokens
+                    spend.cost += day.cost
                     providers.insert(report.provider)
                 }
                 byDay[day.day] = spend
@@ -236,20 +328,28 @@ nonisolated struct SpendSummary: Sendable {
                 for usage in day.byModel.values {
                     tokens += usage.tokens
                     let key = "\(report.provider.rawValue):\(usage.model)"
-                    models[key, default: ModelSpend(model: usage.model, provider: report.provider)].tokens += usage.tokens
-                    models[key, default: ModelSpend(model: usage.model, provider: report.provider)].cost += usage.cost
+                    var model = models[key] ?? ModelSpend(model: usage.model, provider: report.provider)
+                    model.tokens += usage.tokens
+                    model.cost += usage.cost
+                    models[key] = model
                 }
                 for (path, usage) in day.byProject {
-                    projects[path, default: ProjectSpend(path: path)].tokens += usage.tokens
-                    projects[path, default: ProjectSpend(path: path)].cost += usage.cost
+                    var project = projects[path] ?? ProjectSpend(path: path)
+                    project.tokens += usage.tokens
+                    project.cost += usage.cost
+                    projects[path] = project
                 }
                 for (source, usage) in day.bySource {
-                    sources[source, default: SourceSpend(source: source)].tokens += usage.tokens
-                    sources[source, default: SourceSpend(source: source)].cost += usage.cost
+                    var src = sources[source] ?? SourceSpend(source: source)
+                    src.tokens += usage.tokens
+                    src.cost += usage.cost
+                    sources[source] = src
                 }
             }
         }
         days = byDay.values.sorted { $0.day < $1.day }
+        hasChartUsage = days.contains { $0.tokens > 0 }
+        hasChartCost = days.contains { $0.cost > 0 }
         self.models = models.values.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }
         self.sources = sources.values.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }
         let ranked = projects.values.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }

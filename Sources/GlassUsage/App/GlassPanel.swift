@@ -13,6 +13,8 @@ final class GlassPanel: NSPanel {
     /// Open, or opening; false as soon as it starts closing, so a click mid-fade reopens it.
     private(set) var isPresented = false
     private let glass = NSGlassEffectView()
+    private let clipView = NSView()
+    private var hostingView: NSView?
     /// Where `place` last put the window, which opening unrolls to even mid-resize.
     private var restingFrame = NSRect.zero
     /// Bumped on every open, so a close that's still fading out doesn't hide a panel reopened meanwhile.
@@ -38,14 +40,19 @@ final class GlassPanel: NSPanel {
 
         glass.cornerRadius = Self.cornerRadius
         glass.style = .regular
+        glass.wantsLayer = true
         let container = NSView()
+        container.wantsLayer = true
         container.frame = NSRect(origin: .zero, size: contentSizeHint)
-        let insets = Self.shadowInsets
-        glass.frame = NSRect(x: insets.left, y: insets.bottom,
-                             width: container.bounds.width - insets.left - insets.right,
-                             height: container.bounds.height - insets.top - insets.bottom)
+        glass.frame = restingGlassFrame(for: container.bounds.size)
         glass.autoresizingMask = [.width, .height]
         container.addSubview(glass)
+
+        clipView.frame = glass.bounds
+        clipView.autoresizingMask = [.width, .height]
+        clipView.clipsToBounds = true
+        glass.contentView = clipView
+
         glass.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                              owner: cursorTracker))
         PanelCursor.allowSettingInBackground()
@@ -59,19 +66,20 @@ final class GlassPanel: NSPanel {
     static let resizeDuration: TimeInterval = 0.25
 
     func setContent<Content: View>(_ view: Content) {
-        // Pinned to the top and clipped, so a resizing window reveals or hides the bottom edge
-        // instead of re-centering the content on every frame.
+        // Pinned to the top of `clipView` at resting height, so unrolling or folding `glass` reveals
+        // or hides the bottom edge via GPU clipping without forcing SwiftUI layout passes on every frame.
         let hosting = NSHostingView(rootView: view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
         hosting.sizingOptions = []
-        hosting.clipsToBounds = true
-        hosting.frame = glass.bounds
-        hosting.autoresizingMask = [.width, .height]
-        glass.contentView = hosting
+        hosting.frame = clipView.bounds
+        hosting.autoresizingMask = [.width, .minYMargin]
+        clipView.subviews.forEach { $0.removeFromSuperview() }
+        clipView.addSubview(hosting)
+        hostingView = hosting
     }
 
     /// SwiftUI's ideal size for the current content, before the panel has been laid out.
     func idealContentSize() -> CGSize {
-        guard let size = glass.contentView?.fittingSize, size.width > 0, size.height > 0 else { return contentSizeHint }
+        guard let size = hostingView?.fittingSize, size.width > 0, size.height > 0 else { return contentSizeHint }
         return size
     }
 
@@ -84,25 +92,41 @@ final class GlassPanel: NSPanel {
         let frame = NSRect(x: glassX - insets.left, y: top - contentSize.height - insets.bottom,
                            width: contentSize.width + insets.left + insets.right,
                            height: contentSize.height + insets.top + insets.bottom)
+        // Skip duplicate size reports (e.g. from SwiftUI during the open unroll) so they don't
+        // stomp the in-flight presentation animation.
+        guard frame != restingFrame else { return }
         restingFrame = frame
-        guard animated, frame != self.frame else { return setFrame(frame, display: true) }
+        let targetGlass = restingGlassFrame(for: frame.size)
+        guard animated, frame != self.frame else {
+            setFrame(frame, display: true)
+            glass.frame = targetGlass
+            syncHostingFrame(for: targetGlass.size)
+            return
+        }
+        // Lay out SwiftUI once at the target size (top-pinned) before animating the window and glass frames.
+        syncHostingFrame(for: targetGlass.size)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = Self.resizeDuration
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            animator().setFrame(frame, display: true)
+            context.allowsImplicitAnimation = true
+            animator().setFrame(frame, display: false)
+            glass.animator().frame = targetGlass
         }
     }
 
-    /// Opening drops the panel from the menu bar: it fades in while unrolling from a shorter height, its top
-    /// edge fixed. Closing folds it back up as it fades. Reduce Motion keeps only the fades. `takeFocus` makes it
-    /// key, for Escape and keyboard navigation; without it, keystrokes stay with the app underneath.
+    /// Opening drops the panel from the menu bar: it fades in while `NSGlassEffectView` unrolls inside the
+    /// fixed-frame window from a shorter height, its top edge pinned (avoiding per-frame window backing-store
+    /// resizes and SwiftUI relayouts). Closing folds it back up as it fades. Reduce Motion keeps only the fades.
     func present(takeFocus: Bool) {
         isPresented = true
         presentation += 1
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let targetGlass = restingGlassFrame(for: restingFrame.size)
+        if frame != restingFrame { setFrame(restingFrame, display: false) }
         if !isVisible {
             alphaValue = 0
-            if motion { setFrame(folded(restingFrame), display: false) }
+            glass.frame = motion ? foldedGlassFrame(for: restingFrame.size) : targetGlass
+            syncHostingFrame(for: targetGlass.size)
         }
         orderFrontRegardless()
         if takeFocus { makeKey() }
@@ -110,45 +134,69 @@ final class GlassPanel: NSPanel {
             // Gentle enough at the start that the unroll still shows while the fade comes up.
             context.duration = 0.36
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.75, 0.25, 1)
+            context.allowsImplicitAnimation = true
             animator().alphaValue = 1
-            animator().setFrame(restingFrame, display: true)
+            glass.animator().frame = targetGlass
         }
     }
 
     func dismiss(completion: @escaping @MainActor () -> Void) {
         isPresented = false
         PanelCursor.pointerInside = false
+        cursorTracker.stop()
         let shown = presentation
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let foldedGlass = foldedGlassFrame(for: restingFrame.size)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.allowsImplicitAnimation = true
             animator().alphaValue = 0
-            if motion { animator().setFrame(folded(restingFrame), display: true) }
+            if motion { glass.animator().frame = foldedGlass }
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.presentation == shown else { return }
                 self.orderOut(nil)
+                self.glass.frame = self.restingGlassFrame(for: self.restingFrame.size)
                 completion()
             }
         }
     }
 
-    /// `frame` with the glass's bottom raised by a tenth of its height, top edge in place.
-    private func folded(_ frame: NSRect) -> NSRect {
+    private func restingGlassFrame(for windowSize: CGSize) -> NSRect {
         let insets = Self.shadowInsets
-        let lift = ((frame.height - insets.top - insets.bottom) * 0.1).rounded()
-        return NSRect(x: frame.minX, y: frame.minY + lift, width: frame.width, height: frame.height - lift)
+        return NSRect(x: insets.left, y: insets.bottom,
+                      width: max(windowSize.width - insets.left - insets.right, 0),
+                      height: max(windowSize.height - insets.top - insets.bottom, 0))
+    }
+
+    /// `restingGlassFrame` with its bottom raised by a tenth of its height, top edge in place.
+    private func foldedGlassFrame(for windowSize: CGSize) -> NSRect {
+        let full = restingGlassFrame(for: windowSize)
+        let lift = (full.height * 0.1).rounded()
+        return NSRect(x: full.minX, y: full.minY + lift, width: full.width, height: full.height - lift)
+    }
+
+    /// Sizes `hostingView` to the resting glass dimensions pinned to the top edge of `clipView`.
+    private func syncHostingFrame(for glassSize: CGSize) {
+        hostingView?.frame = NSRect(x: 0, y: clipView.bounds.height - glassSize.height,
+                                    width: glassSize.width, height: glassSize.height)
     }
 }
 
 /// Hands the pointer's moves over the glass to `PanelCursor`. The app underneath answers the same moves with its
-/// own cursor, often a few milliseconds after ours (a web view picks it in another process), so after each move the
-/// cursor is set again every millisecond until that app has had time to answer. Its cursor then lasts about a
-/// millisecond, which a screen refresh rarely catches; resetting once per frame left it up for a whole frame.
+/// own cursor, often a few milliseconds after ours (a web view picks it in another process), so after each move we
+/// reassert with a short 4ms burst (under half a 120Hz frame) and step down to 16ms until it settles—cutting
+/// main-thread timer wakeups and WindowServer IPC by >90% compared to a continuous 1ms spin.
 private final class CursorTracker: NSResponder {
-    private static let settle: CFTimeInterval = 0.25
+    private static let fastPhase: CFTimeInterval = 0.04
+    private static let settle: CFTimeInterval = 0.20
+    private static let fastInterval: TimeInterval = 0.004
+    private static let slowInterval: TimeInterval = 0.016
+
     private var timer: Timer?
+    private var isFastPhase = false
+    private var fastUntil: CFTimeInterval = 0
     private var holdUntil: CFTimeInterval = 0
 
     override func mouseEntered(with event: NSEvent) { moved() }
@@ -160,22 +208,37 @@ private final class CursorTracker: NSResponder {
 
     private func moved() {
         PanelCursor.pointerInside = true
-        holdUntil = CACurrentMediaTime() + Self.settle
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 0.001, repeats: true) { [weak self] _ in
+        let now = CACurrentMediaTime()
+        fastUntil = now + Self.fastPhase
+        holdUntil = now + Self.settle
+        if timer == nil || !isFastPhase {
+            schedule(interval: Self.fastInterval, fast: true)
+        }
+    }
+
+    private func schedule(interval: TimeInterval, fast: Bool) {
+        timer?.invalidate()
+        isFastPhase = fast
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.reassert() }
         }
+        timer.tolerance = fast ? 0.0005 : 0.002
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
     private func reassert() {
-        guard PanelCursor.pointerInside, CACurrentMediaTime() < holdUntil else { return stop() }
+        let now = CACurrentMediaTime()
+        guard PanelCursor.pointerInside, now < holdUntil else { return stop() }
         PanelCursor.apply()
+        if isFastPhase, now >= fastUntil {
+            schedule(interval: Self.slowInterval, fast: false)
+        }
     }
 
-    private func stop() {
+    func stop() {
         timer?.invalidate()
         timer = nil
+        isFastPhase = false
     }
 }

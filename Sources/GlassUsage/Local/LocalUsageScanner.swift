@@ -35,18 +35,49 @@ actor LocalUsageScanner {
     /// Parse state by log path; loaded from disk on the first scan.
     private var files: [String: FileState]?
     private var pricing: PricingTable?
+    private var pricingRefreshTask: Task<Void, Never>?
+
+    private struct BuildSignature: Equatable {
+        let todayStart: Date
+        let readProtectedFolders: Bool
+        let pricingFetchedAt: Date?
+        let accountsKey: [String]
+    }
+    private var lastBuild: (signature: BuildSignature, rootsCheckedAt: Date, reports: [ProviderID: LocalUsageReport])?
+    private static let rootsRefreshInterval: TimeInterval = 10 * 60
 
     private var cacheDirectory: URL { AppPaths.supportDirectory.appending(path: "local-usage-cache", directoryHint: .isDirectory) }
 
     /// `readProtectedFolders`: whether project folders macOS guards may be read to find their repository.
-    func scan(now: Date = .now, readProtectedFolders: Bool, accounts: [ProviderAccount] = []) async -> [ProviderID: LocalUsageReport] {
-        if pricing == nil || pricing!.fetchedAt.map({ now.timeIntervalSince($0) > 24 * 3600 }) ?? true {
-            pricing = await PricingTable.load()
+    /// `onPricingRefresh`: optional callback fired when an asynchronous background pricing download succeeds.
+    func scan(now: Date = .now, readProtectedFolders: Bool, accounts: [ProviderAccount] = [],
+              onPricingRefresh: (@Sendable () -> Void)? = nil) async -> [ProviderID: LocalUsageReport] {
+        // Never block cold start or panel open on GitHub raw download; use cached/built-in pricing immediately
+        // and refresh stale catalogs asynchronously in the background.
+        let needsPricingRefresh: Bool
+        if let existing = pricing {
+            needsPricingRefresh = existing.fetchedAt.map { now.timeIntervalSince($0) > 24 * 3600 } ?? true
+        } else {
+            let loaded = PricingTable.loadCached(now: now)
+            pricing = loaded.table
+            needsPricingRefresh = loaded.needsRefresh
         }
-        var files = self.files ?? loadCache()
+        if needsPricingRefresh, pricingRefreshTask == nil {
+            pricingRefreshTask = Task.detached(priority: .utility) { [weak self] in
+                let fresh = await PricingTable.fetchAndCache()
+                await self?.finishPricingRefresh(fresh, notify: onPricingRefresh)
+            }
+        }
+
+        var files: [String: FileState]
+        if let cached = self.files {
+            files = cached
+        } else {
+            files = await loadCache()
+        }
         let cutoff = now.addingTimeInterval(-Double(Self.reportDays + 1) * 86_400)
         var seen = Set<String>()
-        var changed: [String] = []
+        var toParse: [(file: LogFile, source: LocalSource, resume: FileState?)] = []
 
         for (source, roots) in Self.roots(accounts: accounts) {
             for file in Self.logFiles(in: roots, source: source, modifiedAfter: cutoff) {
@@ -56,18 +87,58 @@ actor LocalUsageScanner {
                 if let previous, previous.size == file.size, previous.modified == file.modified { continue }
                 // Grown files continue from the last parsed line; shrunk ones start over.
                 let resume = previous.flatMap { $0.size < file.size ? $0 : nil }
-                files[file.path] = Self.parse(file, source: source, resume: resume)
-                changed.append(file.path)
+                toParse.append((file, source, resume))
             }
         }
+
+        var changed: [String] = []
+        changed.reserveCapacity(toParse.count)
+        if toParse.count <= 2 {
+            for item in toParse {
+                files[item.file.path] = Self.parse(item.file, source: item.source, resume: item.resume)
+                changed.append(item.file.path)
+            }
+        } else {
+            let maxConcurrency = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
+            await withTaskGroup(of: (String, FileState).self) { group in
+                var iterator = toParse.makeIterator()
+                for _ in 0..<min(maxConcurrency, toParse.count) {
+                    if let item = iterator.next() {
+                        group.addTask { (item.file.path, Self.parse(item.file, source: item.source, resume: item.resume)) }
+                    }
+                }
+                while let (path, state) = await group.next() {
+                    files[path] = state
+                    changed.append(path)
+                    if let item = iterator.next() {
+                        group.addTask { (item.file.path, Self.parse(item.file, source: item.source, resume: item.resume)) }
+                    }
+                }
+            }
+        }
+
         let removed = files.keys.filter { !seen.contains($0) }
         for path in removed { files[path] = nil }
         self.files = files
         saveCache(changed: changed, removed: removed, in: files)
 
+        let activePricing = self.pricing ?? .builtIn
+        let signature = BuildSignature(
+            todayStart: Calendar.current.startOfDay(for: now),
+            readProtectedFolders: readProtectedFolders,
+            pricingFetchedAt: activePricing.fetchedAt,
+            accountsKey: accounts.map { "\($0.id):\($0.normalizedDirectoryPath ?? "")" }
+        )
+        if changed.isEmpty && removed.isEmpty,
+           let lastBuild,
+           lastBuild.signature == signature,
+           now.timeIntervalSince(lastBuild.rootsCheckedAt) < Self.rootsRefreshInterval {
+            return lastBuild.reports
+        }
+
         var keys = Set<String>()
         var entries: [UsageEntry] = []
-        // Looked up on every scan rather than cached: repositories and worktrees come and go.
+        // Looked up when logs change, settings change, or periodically: repositories and worktrees come and go.
         var roots: [String: String] = [:]
         for state in files.values {
             for var entry in state.entries where entry.at >= cutoff && keys.insert(entry.key).inserted {
@@ -79,16 +150,21 @@ actor LocalUsageScanner {
                 entries.append(entry)
             }
         }
-        let pricing = self.pricing ?? .builtIn
-        return Dictionary(uniqueKeysWithValues: ProviderID.allCases.map { provider in
-            (provider, LocalUsageReport.build(provider: provider, entries: entries, pricing: pricing,
-                                              days: Self.reportDays, now: now))
-        })
+        let reports = LocalUsageReport.buildAll(entries: entries, pricing: activePricing, days: Self.reportDays, now: now)
+        lastBuild = (signature, now, reports)
+        return reports
+    }
+
+    private func finishPricingRefresh(_ fresh: PricingTable?, notify: (@Sendable () -> Void)?) {
+        pricingRefreshTask = nil
+        guard let fresh else { return }
+        pricing = fresh
+        notify?()
     }
 
     // MARK: Discovery
 
-    private struct LogFile {
+    private struct LogFile: Sendable {
         let url: URL
         let size: Int
         /// Set for SQLite databases only.
@@ -142,20 +218,22 @@ actor LocalUsageScanner {
 
     private static func logFiles(in roots: [URL], source: LocalSource, modifiedAfter cutoff: Date) -> [LogFile] {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
+        let keySet = Set(keys)
         var files: [LogFile] = []
         let isDatabase = source == .antigravity
+        let expectedExt = isDatabase ? "db" : "jsonl"
         for root in roots {
             guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
                                                                   options: [.skipsHiddenFiles]) else { continue }
-            for case let url as URL in enumerator where url.pathExtension == (isDatabase ? "db" : "jsonl") {
+            for case let url as URL in enumerator where url.pathExtension == expectedExt {
                 if source == .codexCLI && !url.lastPathComponent.hasPrefix("rollout-") { continue }
                 if source == .museCode && url.lastPathComponent != "session.jsonl" { continue }
-                guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                guard let values = try? url.resourceValues(forKeys: keySet), values.isRegularFile == true,
                       var mtime = values.contentModificationDate, var size = values.fileSize else { continue }
                 if isDatabase {
                     // Recent writes sit in the WAL until SQLite checkpoints them into the database.
                     let wal = URL(fileURLWithPath: url.path + "-wal")
-                    if let walValues = try? wal.resourceValues(forKeys: Set(keys)), let walSize = walValues.fileSize {
+                    if let walValues = try? wal.resourceValues(forKeys: keySet), let walSize = walValues.fileSize {
                         size += walSize
                         mtime = max(mtime, walValues.contentModificationDate ?? mtime)
                     }
@@ -208,6 +286,7 @@ actor LocalUsageScanner {
 
     /// Calls `body` for each complete line after `offset` that contains one of `needles`.
     /// Returns the offset just past the last complete line.
+    /// `body` receives a zero-copy slice backed by `data` and must not let the `Data` escape the call.
     static func forEachLine(in data: Data, from offset: Int, containingAny needles: [[UInt8]],
                             body: (Data) -> Void) -> Int {
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
@@ -222,7 +301,11 @@ actor LocalUsageScanner {
                     let relevant = needles.contains { needle in
                         needle.withUnsafeBytes { memmem(line, length, $0.baseAddress, needle.count) != nil }
                     }
-                    if relevant { body(Data(bytes: line, count: length)) }
+                    if relevant {
+                        let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: line),
+                                         count: length, deallocator: .none)
+                        body(slice)
+                    }
                 }
                 start = end + 1
             }
@@ -237,22 +320,47 @@ actor LocalUsageScanner {
         return cacheDirectory.appending(path: "\(digest).plist")
     }
 
-    private func loadCache() -> [String: FileState] {
+    private func loadCache() async -> [String: FileState] {
         let fm = FileManager.default
         // Before 1.2.6 the whole cache was one plist, rewritten on every scan.
         try? fm.removeItem(at: AppPaths.supportDirectory.appending(path: "local-usage-cache.plist"))
-        var files: [String: FileState] = [:]
         let urls = (try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
-        let decoder = PropertyListDecoder()
-        for url in urls {
+        guard !urls.isEmpty else { return [:] }
+
+        @Sendable func decodeFile(_ url: URL) -> (String, FileState)? {
             guard let data = try? Data(contentsOf: url),
-                  let stored = try? decoder.decode(StoredFile.self, from: data),
+                  let stored = try? PropertyListDecoder().decode(StoredFile.self, from: data),
                   stored.version == StoredFile.currentVersion else {
                 // Unreadable or from another version: its log is parsed afresh.
-                try? fm.removeItem(at: url)
-                continue
+                try? FileManager.default.removeItem(at: url)
+                return nil
             }
-            files[stored.path] = stored.state
+            return (stored.path, stored.state)
+        }
+
+        var files: [String: FileState] = [:]
+        files.reserveCapacity(urls.count)
+        if urls.count <= 8 {
+            for url in urls {
+                if let (path, state) = decodeFile(url) { files[path] = state }
+            }
+            return files
+        }
+
+        let maxConcurrency = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        await withTaskGroup(of: (String, FileState)?.self) { group in
+            var iterator = urls.makeIterator()
+            for _ in 0..<min(maxConcurrency, urls.count) {
+                if let url = iterator.next() {
+                    group.addTask { decodeFile(url) }
+                }
+            }
+            while let result = await group.next() {
+                if let (path, state) = result { files[path] = state }
+                if let url = iterator.next() {
+                    group.addTask { decodeFile(url) }
+                }
+            }
         }
         return files
     }

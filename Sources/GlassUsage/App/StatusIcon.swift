@@ -8,10 +8,17 @@ enum StatusIcon {
     static let staleAfter: TimeInterval = 30 * 60
 
     /// One ring as drawn. A nil fraction draws an empty track.
-    struct Ring {
+    struct Ring: Hashable {
         var fraction: Double?
         var dimmed = false
     }
+
+    private struct GlyphKey: Hashable {
+        let outer: Ring
+        let inner: Ring?
+    }
+
+    private static var glyphCache: [GlyphKey: NSImage] = [:]
 
     private static let glyphSize: CGFloat = 16
     private static let lineWidth: CGFloat = 2.2
@@ -50,11 +57,14 @@ enum StatusIcon {
 
     /// A single icon without a percentage, as Settings' ring buttons show it.
     static func glyph(outer: Ring, inner: Ring?) -> NSImage {
+        let key = GlyphKey(outer: outer, inner: inner)
+        if let cached = glyphCache[key] { return cached }
         let image = NSImage(size: NSSize(width: glyphSize, height: glyphSize), flipped: false) { rect in
             drawGlyph(in: rect, outer: outer, inner: inner)
             return true
         }
         image.isTemplate = true
+        glyphCache[key] = image
         return image
     }
 

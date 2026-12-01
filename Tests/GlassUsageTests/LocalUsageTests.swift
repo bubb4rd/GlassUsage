@@ -221,4 +221,58 @@ import Testing
         #expect(abs((report.days.last?.cost ?? 0) - 4) < 1e-9, "priced from the built-in table at $4 per million input tokens")
         #expect(!report.hasUnpriced)
     }
+
+    @Test func buildAllMatchesPerProviderBuildAcrossDSTBoundary() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Chicago"))
+        // Nov 1, 2026 is the US fall-back DST transition (25-hour day in America/Chicago).
+        func at(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute))!
+        }
+        let entries = [
+            UsageEntry(key: "c1", at: at(10, 31, 23, 30), provider: .claude, source: .claudeCode,
+                       model: "claude-opus-5-5", tokens: TokenCounts(input: 500_000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: "/work/app"),
+            UsageEntry(key: "c2", at: at(11, 1, 0, 30), provider: .claude, source: .claudeCode,
+                       model: "claude-opus-5-5", tokens: TokenCounts(input: 250_000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: "/work/app"),
+            UsageEntry(key: "c3", at: at(11, 1, 23, 45), provider: .claude, source: .omp,
+                       model: "claude-opus-5-5", tokens: TokenCounts(input: 250_000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: "/work/app"),
+            UsageEntry(key: "x1", at: at(11, 2, 1, 0), provider: .codex, source: .codexCLI,
+                       model: "gpt-5.1-codex-mini", tokens: TokenCounts(input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: "/work/api"),
+        ]
+        let now = at(11, 2, 12, 0)
+        let combined = LocalUsageReport.buildAll(
+            entries: entries, pricing: .builtIn, days: 3, now: now, calendar: calendar)
+        for provider in ProviderID.allCases {
+            let single = LocalUsageReport.build(
+                provider: provider, entries: entries, pricing: .builtIn, days: 3, now: now, calendar: calendar)
+            #expect(combined[provider] == single, "single-pass buildAll must match per-provider build for \(provider)")
+        }
+
+        let claude = try #require(combined[.claude])
+        #expect(claude.days.map(\.tokens) == [500_000, 500_000, 0], "both ends of the 25-hour DST day bucket into Nov 1")
+
+        let today = Date.now
+        let liveEntries = [
+            UsageEntry(key: "l1", at: today, provider: .claude, source: .claudeCode,
+                       model: "claude-opus-5-5", tokens: TokenCounts(input: 500_000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: "/work/app"),
+            UsageEntry(key: "l2", at: today, provider: .codex, source: .codexCLI,
+                       model: "gpt-5.1-codex-mini", tokens: TokenCounts(input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: "/work/api"),
+        ]
+        let live = LocalUsageReport.buildAll(entries: liveEntries, pricing: .builtIn, days: 3, now: today)
+        let reports = [try #require(live[.claude]), try #require(live[.codex])]
+        let summaryA = SpendSummary(reports: reports, range: .week, unit: .value)
+        let summaryB = SpendSummary(reports: reports, range: .week, unit: .value)
+        #expect(summaryA == summaryB)
+        #expect(summaryA.hasChartUsage)
+        #expect(summaryA.hasChartCost)
+        #expect(summaryA.days.last?.isToday == true)
+        #expect(summaryA.models.first?.displayName == "Opus 5.5")
+    }
 }
+

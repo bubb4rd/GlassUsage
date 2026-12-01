@@ -100,21 +100,14 @@ private struct SpendLedger: View {
     let lists: [SpendBreakdown]
     let palette: SpendPalette
 
-    @State private var hovered: Date?
-    @Environment(\.revealDelay) private var base
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let chartHeight: CGFloat = 52
-
     var body: some View {
         // Dollars, like the headline; tokens when they lead, or when no model in the chart has a price.
         let byCost = summary.chartsByCost
-        let value: (DaySpend) -> Double = { $0.value(byCost: byCost) }
-        let peak = max(summary.days.map(value).max() ?? 0, .leastNonzeroMagnitude)
-        let average = summary.days.map(value).reduce(0, +) / Double(max(summary.days.count, 1))
+        let values = summary.days.map { $0.value(byCost: byCost) }
+        let peak = max(values.max() ?? 0, .leastNonzeroMagnitude)
+        let average = values.reduce(0, +) / Double(max(summary.days.count, 1))
         let spacing: CGFloat = summary.days.count > 14 ? 2 : 4
-        // Columns grow from the baseline left to right, the whole sweep within a quarter second.
-        let stagger = min(0.015, 0.25 / Double(max(summary.days.count, 1)))
+
         VStack(alignment: .leading, spacing: 0) {
             let amount: (Double) -> String = byCost ? Format.dollars : { Format.tokens(Int($0)) }
             let full = "avg \(amount(average))/day · peak \(amount(peak))"
@@ -132,43 +125,8 @@ private struct SpendLedger: View {
             .frame(height: 14)
             .padding(.top, 8)
 
-            Revealing { grown in
-                HStack(alignment: .bottom, spacing: spacing) {
-                    ForEach(Array(summary.days.enumerated()), id: \.element.id) { index, day in
-                        DayBar(segments: day.segments(summary.providers, byCost: byCost), palette: palette,
-                               height: Self.chartHeight * value(day) / peak,
-                               progress: grown || reduceMotion ? 1 : 0,
-                               highlighted: hovered.map { $0 == day.id }, seed: index)
-                            .animation(Motion.curve(grown, Motion.draw, delay: base + 0.05 + stagger * Double(index)), value: grown)
-                            .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: range)
-                            .frame(maxWidth: .infinity, maxHeight: Self.chartHeight, alignment: .bottom)
-                            .opacity(day.inRange ? 1 : 0.55)
-                            .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: day.inRange)
-                            .contentShape(Rectangle())
-                            .onHover { inside in
-                                if inside { hovered = day.id } else if hovered == day.id { hovered = nil }
-                            }
-                            .accessibilityElement()
-                            .accessibilityLabel(day.readout(byCost: byCost))
-                    }
-                }
-            }
-            .frame(height: Self.chartHeight)
-            .overlay(alignment: .top) {
-                HorizontalRule()
-                    .stroke(Color.primary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-                    .frame(height: 1)
-                    .offset(y: Self.chartHeight * (1 - average / peak) - 0.5)
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: average / peak)
-                    .allowsHitTesting(false)
-            }
-            .padding(.top, 6)
-
-            axis(spacing: spacing, byCost: byCost)
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-                .frame(height: 12)
-                .padding(.top, 5)
+            LedgerChartBlock(summary: summary, range: range, palette: palette, byCost: byCost,
+                             values: values, peak: peak, average: average, spacing: spacing)
 
             Group {
                 if summary.tokens.total > 0 {
@@ -193,11 +151,133 @@ private struct SpendLedger: View {
         }
         .monospacedDigit()
     }
+}
+
+/// Owns the hovered day state so scrubbing across bars only updates the chart and axis readout,
+/// never re-evaluating the token mix or breakdown rows below.
+private struct LedgerChartBlock: View {
+    let summary: SpendSummary
+    let range: SpendRange
+    let palette: SpendPalette
+    let byCost: Bool
+    let values: [Double]
+    let peak: Double
+    let average: Double
+    let spacing: CGFloat
+
+    @State private var hoveredIndex: Int?
+    @State private var chartWidth: CGFloat = 1
+    @Environment(\.chartFill) private var fill
+    @Environment(\.revealDelay) private var base
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let chartHeight: CGFloat = 52
+
+    var body: some View {
+        // Columns grow from the baseline left to right, the whole sweep within a quarter second.
+        let stagger = min(0.015, 0.25 / Double(max(summary.days.count, 1)))
+        VStack(alignment: .leading, spacing: 0) {
+            Revealing { grown in
+                if fill == .dither {
+                    ditherChart(grown: grown, stagger: stagger)
+                } else {
+                    solidChart(grown: grown, stagger: stagger)
+                }
+            }
+            .frame(height: Self.chartHeight)
+            .overlay(alignment: .top) {
+                HorizontalRule()
+                    .stroke(Color.primary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                    .frame(height: 1)
+                    .offset(y: Self.chartHeight * (1 - average / peak) - 0.5)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: average / peak)
+                    .allowsHitTesting(false)
+            }
+            .padding(.top, 6)
+
+            axis
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .frame(height: 12)
+                .padding(.top, 5)
+        }
+        .onChange(of: summary.days.count) { hoveredIndex = nil }
+    }
+
+    private func ditherChart(grown: Bool, stagger: Double) -> some View {
+        let columns = summary.days.enumerated().map { index, day in
+            DitherLedgerChart.Column(
+                slices: day.segments(summary.providers, byCost: byCost).reversed(),
+                seed: index)
+        }
+        let colors = Dictionary(uniqueKeysWithValues: summary.providers.map { ($0, palette.color(for: $0)) })
+        let heights = DoubleArrayVector(values.map { Double(Self.chartHeight) * $0 / peak })
+        let opacities = DoubleArrayVector(summary.days.map { $0.inRange ? 1.0 : 0.55 })
+        let totalDuration = Motion.drawDuration + stagger * Double(max(summary.days.count - 1, 0))
+        let waveAnim: Animation? = reduceMotion ? nil : (grown ? .linear(duration: totalDuration).delay(base + 0.05) : Motion.exit)
+
+        return DitherLedgerChart(
+            columns: columns,
+            colors: colors,
+            spacing: spacing,
+            wave: grown || reduceMotion ? 1 : 0,
+            closing: !grown,
+            stagger: stagger,
+            heights: heights,
+            opacities: opacities,
+            highlighted: hoveredIndex)
+            .animation(waveAnim, value: grown)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: range)
+            .contentShape(Rectangle())
+            .onGeometryChange(for: CGFloat.self, of: \.size.width) { chartWidth = max($0, 1) }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point):
+                    let count = summary.days.count
+                    guard count > 0 else { hoveredIndex = nil; return }
+                    let raw = Int(floor(point.x / chartWidth * CGFloat(count)))
+                    let clamped = min(max(raw, 0), count - 1)
+                    if hoveredIndex != clamped { hoveredIndex = clamped }
+                case .ended:
+                    if hoveredIndex != nil { hoveredIndex = nil }
+                }
+            }
+            .accessibilityChildren {
+                HStack(spacing: spacing) {
+                    ForEach(summary.days) { day in
+                        Color.clear
+                            .accessibilityElement()
+                            .accessibilityLabel(day.readout(byCost: byCost))
+                    }
+                }
+            }
+    }
+
+    private func solidChart(grown: Bool, stagger: Double) -> some View {
+        HStack(alignment: .bottom, spacing: spacing) {
+            ForEach(Array(summary.days.enumerated()), id: \.element.id) { index, day in
+                SolidDayBar(segments: day.segments(summary.providers, byCost: byCost), palette: palette,
+                            height: Self.chartHeight * values[index] / peak,
+                            progress: grown || reduceMotion ? 1 : 0)
+                    .animation(Motion.curve(grown, Motion.draw, delay: base + 0.05 + stagger * Double(index)), value: grown)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: range)
+                    .frame(maxWidth: .infinity, maxHeight: Self.chartHeight, alignment: .bottom)
+                    .opacity(day.inRange ? 1 : 0.55)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: day.inRange)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside { hoveredIndex = index } else if hoveredIndex == index { hoveredIndex = nil }
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel(day.readout(byCost: byCost))
+            }
+        }
+    }
 
     @ViewBuilder
-    private func axis(spacing: CGFloat, byCost: Bool) -> some View {
-        if let day = summary.days.first(where: { $0.id == hovered }) {
-            Text(day.readout(byCost: byCost)).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+    private var axis: some View {
+        if let index = hoveredIndex, index < summary.days.count {
+            Text(summary.days[index].readout(byCost: byCost)).foregroundStyle(.secondary).frame(maxWidth: .infinity)
         } else if summary.days.count > 7, let first = summary.days.first {
             HStack {
                 Text(first.shortDate)
@@ -209,10 +289,9 @@ private struct SpendLedger: View {
         } else {
             HStack(spacing: spacing) {
                 ForEach(summary.days) { day in
-                    let today = Calendar.current.isDateInToday(day.day)
-                    Text(day.day.formatted(.dateTime.weekday(.narrow)))
-                        .fontWeight(today ? .semibold : .regular)
-                        .foregroundStyle(today ? .secondary : .tertiary)
+                    Text(day.weekdayNarrow)
+                        .fontWeight(day.isToday ? .semibold : .regular)
+                        .foregroundStyle(day.isToday ? .secondary : .tertiary)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -220,26 +299,17 @@ private struct SpendLedger: View {
     }
 }
 
-/// A day's column, stacked by provider; empty days keep a baseline stub so the timeline stays readable.
-private struct DayBar: View {
+/// A solid-mode day column, stacked by provider; empty days keep a baseline stub so the timeline stays readable.
+private struct SolidDayBar: View {
     /// Provider slices, top of the stack first, with their share of the column.
     let segments: [(provider: ProviderID, share: Double)]
     let palette: SpendPalette
     let height: CGFloat
     /// 0 folds the column to its baseline, 1 draws it at full height.
     let progress: CGFloat
-    /// Nil while no day is hovered; else whether this one is. Dithered columns pick out the hovered day.
-    let highlighted: Bool?
-    /// The column's place in the chart, varying the dither texture.
-    let seed: Int
-
-    @Environment(\.chartFill) private var fill
 
     var body: some View {
-        if fill == .dither {
-            DitherColumn(slices: segments.reversed().map { (palette.color(for: $0.provider), $0.share) }, height: height,
-                         progress: Double(progress), highlighted: highlighted, seed: seed)
-        } else if height < 1 || segments.isEmpty {
+        if height < 1 || segments.isEmpty {
             Capsule().fill(Theme.track).frame(height: 2).opacity(progress)
         } else {
             let slit: CGFloat = segments.count > 1 && height >= CGFloat(segments.count) * 4 ? 1 : 0
@@ -276,57 +346,29 @@ private struct SpendCalendar: View {
     let lists: [SpendBreakdown]
     let palette: SpendPalette
 
-    @State private var hovered: Date?
-    @Environment(\.revealDelay) private var base
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let labelWidth: CGFloat = 40
-    private static let cellWidth: CGFloat = 19
-    private static let cellSpacing: CGFloat = 3
-
-    private enum Slot {
+    fileprivate enum Slot {
         case empty, future, day(DaySpend)
     }
 
-    private struct Week: Identifiable {
+    fileprivate struct Week: Identifiable {
         let start: Date
+        let label: String
         let slots: [Slot]
+        let hasInRange: Bool
+        let inRangeTokens: Int
+        let inRangeCost: Double
         var id: Date { start }
-
-        var inRangeDays: [DaySpend] {
-            slots.compactMap { slot in
-                if case .day(let day) = slot, day.inRange { return day }
-                return nil
-            }
-        }
     }
 
     var body: some View {
-        let weeks = weeks()
+        let weeks = buildWeeks()
         let byCost = summary.chartsByCost
         let peak = max(summary.days.map { $0.value(byCost: byCost) }.max() ?? 0, .leastNonzeroMagnitude)
         let cellHeight: CGFloat = weeks.count > 2 ? 14 : 20
-        Revealing { grown in grid(weeks: weeks, byCost: byCost, peak: peak, cellHeight: cellHeight, grown: grown) }
-    }
 
-    private func grid(weeks: [Week], byCost: Bool, peak: Double, cellHeight: CGFloat, grown: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 0) {
-                Color.clear.frame(width: Self.labelWidth, height: 1)
-                HStack(spacing: Self.cellSpacing) {
-                    ForEach(Array(weekdayLetters.enumerated()), id: \.offset) { _, letter in
-                        Text(letter).frame(width: Self.cellWidth)
-                    }
-                }
-            }
-            .font(.system(size: 9.5))
-            .foregroundStyle(.tertiary)
-
-            ForEach(Array(weeks.enumerated()), id: \.element.id) { index, week in
-                weekRow(week, index: index, byCost: byCost, peak: peak, cellHeight: cellHeight, grown: grown)
-            }
-
-            readout(byCost: byCost).padding(.top, 2)
+            CalendarGridBlock(summary: summary, range: range, palette: palette, weeks: weeks,
+                              byCost: byCost, peak: peak, cellHeight: cellHeight)
 
             if !summary.models.isEmpty, !lists.isEmpty {
                 BreakdownRows(summary: summary, breakdown: $breakdown, lists: lists, palette: palette).padding(.top, 8)
@@ -337,106 +379,6 @@ private struct SpendCalendar: View {
         }
         .padding(.top, 10)
         .monospacedDigit()
-    }
-
-    /// Cells pop in along a diagonal wave from the first week's first day.
-    private func weekRow(_ week: Week, index: Int, byCost: Bool, peak: Double, cellHeight: CGFloat, grown: Bool) -> some View {
-        HStack(spacing: 0) {
-            Text(week.start.formatted(.dateTime.month(.abbreviated).day()))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .frame(width: Self.labelWidth, alignment: .leading)
-            HStack(spacing: Self.cellSpacing) {
-                ForEach(Array(week.slots.enumerated()), id: \.offset) { offset, slot in
-                    cell(slot, byCost: byCost, peak: peak, height: cellHeight)
-                        .frame(width: Self.cellWidth, height: cellHeight)
-                        .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: range)
-                        .scaleEffect(grown || reduceMotion ? 1 : 0.4)
-                        .opacity(grown ? 1 : 0)
-                        .animation(Motion.curve(grown, Motion.enter, delay: base + 0.04 + 0.025 * Double(index + offset)),
-                                   value: grown)
-                }
-            }
-            Spacer(minLength: 4)
-            let days = week.inRangeDays
-            if !days.isEmpty {
-                let tokens = days.reduce(0) { $0 + $1.tokens }
-                let cost = days.reduce(0) { $0 + $1.cost }
-                let lead = byCost ? cost > 0 : tokens > 0
-                let figures = SpendText.figures(tokens: tokens, cost: cost, byCost: byCost)
-                // The lead figure sits in the lead column, under the list rows'.
-                HStack(spacing: 8) {
-                    Text(figures.other)
-                        .foregroundStyle(.secondary)
-                        .frame(width: SpendColumn.other, alignment: .trailing)
-                    Text(figures.lead)
-                        .fontWeight(lead ? .semibold : .regular)
-                        .frame(width: SpendColumn.lead, alignment: .trailing)
-                }
-                .font(.system(size: 11.5))
-                .opacity(lead ? 1 : 0.45)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func cell(_ slot: Slot, byCost: Bool, peak: Double, height: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 4)
-        switch slot {
-        case .empty:
-            Color.clear
-        case .future:
-            shape.strokeBorder(Theme.hair, lineWidth: 0.5)
-        case .day(let day):
-            let value = day.value(byCost: byCost)
-            let intensity = value > 0 ? 0.22 + 0.78 * pow(value / peak, 0.7) : 0
-            let segments = day.segments(summary.providers, byCost: byCost)
-            let slit = segments.count > 1 ? palette.slit : 0
-            let inner = height - slit * CGFloat(segments.count - 1)
-            VStack(spacing: slit) {
-                ForEach(segments, id: \.provider) { segment in
-                    Rectangle()
-                        .fill(day.inRange ? palette.color(for: segment.provider) : Color.primary)
-                        .opacity(day.inRange ? intensity : intensity * 0.45)
-                        .frame(height: inner * segment.share)
-                }
-            }
-            .frame(maxHeight: .infinity, alignment: .bottom)
-            .background(Theme.track)
-            .clipShape(shape)
-            .overlay {
-                if Calendar.current.isDateInToday(day.day) {
-                    shape.strokeBorder(Color.primary.opacity(0.55), lineWidth: 1)
-                }
-            }
-            .contentShape(shape)
-            .onHover { inside in
-                if inside { hovered = day.id } else if hovered == day.id { hovered = nil }
-            }
-            .accessibilityElement()
-            .accessibilityLabel(day.readout(byCost: byCost))
-        }
-    }
-
-    private func readout(byCost: Bool) -> some View {
-        func amounts(tokens: Int, cost: Double) -> String { SpendText.amounts(tokens: tokens, cost: cost, byCost: byCost) }
-        return Group {
-            if let day = summary.days.first(where: { $0.id == hovered }) {
-                Text(day.readout(byCost: byCost)).foregroundStyle(.secondary)
-            } else if range == .today {
-                let prior = summary.days.filter { !$0.inRange }
-                Text("Prior \(prior.count) days, in gray · "
-                    + amounts(tokens: prior.reduce(0) { $0 + $1.tokens }, cost: prior.reduce(0) { $0 + $1.cost }))
-            } else if let peak = summary.days.filter(\.inRange).max(by: { $0.value(byCost: byCost) < $1.value(byCost: byCost) }),
-                      peak.value(byCost: byCost) > 0 {
-                Text("Peak \(peak.dayLabel) · \(amounts(tokens: peak.tokens, cost: peak.cost))")
-            } else {
-                Text("No usage \(range.inPhrase) yet")
-            }
-        }
-        .font(.system(size: 10.5))
-        .foregroundStyle(.tertiary)
     }
 
     private var chips: some View {
@@ -465,22 +407,173 @@ private struct SpendCalendar: View {
 
     /// Whole weeks from the one holding the first charted day through the current one, in the
     /// locale's week order. Slots before the chart are empty; days after today are outlined.
-    private func weeks() -> [Week] {
+    private func buildWeeks() -> [Week] {
         let calendar = Calendar.current
         guard let first = summary.days.first?.day, let last = summary.days.last?.day,
               var start = calendar.dateInterval(of: .weekOfYear, for: first)?.start else { return [] }
         let byDay = Dictionary(summary.days.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
         var weeks: [Week] = []
         while start <= last {
+            var hasInRange = false
+            var inRangeTokens = 0
+            var inRangeCost = 0.0
             let slots = (0..<7).map { offset -> Slot in
                 let date = calendar.date(byAdding: .day, value: offset, to: start)!
-                if let day = byDay[date] { return .day(day) }
+                if let day = byDay[date] {
+                    if day.inRange {
+                        hasInRange = true
+                        inRangeTokens += day.tokens
+                        inRangeCost += day.cost
+                    }
+                    return .day(day)
+                }
                 return date > last ? .future : .empty
             }
-            weeks.append(Week(start: start, slots: slots))
+            let label = start.formatted(.dateTime.month(.abbreviated).day())
+            weeks.append(Week(start: start, label: label, slots: slots, hasInRange: hasInRange,
+                              inRangeTokens: inRangeTokens, inRangeCost: inRangeCost))
             start = calendar.date(byAdding: .weekOfYear, value: 1, to: start)!
         }
         return weeks
+    }
+}
+
+/// Owns the hovered calendar day so scrubbing across cells never recomputes `weeks()`, `BreakdownRows`, or `chips`.
+private struct CalendarGridBlock: View {
+    let summary: SpendSummary
+    let range: SpendRange
+    let palette: SpendPalette
+    let weeks: [SpendCalendar.Week]
+    let byCost: Bool
+    let peak: Double
+    let cellHeight: CGFloat
+
+    @State private var hovered: Date?
+    @Environment(\.revealDelay) private var base
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let labelWidth: CGFloat = 40
+    private static let cellWidth: CGFloat = 19
+    private static let cellSpacing: CGFloat = 3
+
+    var body: some View {
+        Revealing { grown in
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 0) {
+                    Color.clear.frame(width: Self.labelWidth, height: 1)
+                    HStack(spacing: Self.cellSpacing) {
+                        ForEach(Array(weekdayLetters.enumerated()), id: \.offset) { _, letter in
+                            Text(letter).frame(width: Self.cellWidth)
+                        }
+                    }
+                }
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+
+                ForEach(Array(weeks.enumerated()), id: \.element.id) { index, week in
+                    weekRow(week, index: index, grown: grown)
+                }
+
+                readout.padding(.top, 2)
+            }
+        }
+    }
+
+    /// Cells pop in along a diagonal wave from the first week's first day.
+    private func weekRow(_ week: SpendCalendar.Week, index: Int, grown: Bool) -> some View {
+        HStack(spacing: 0) {
+            Text(week.label)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .frame(width: Self.labelWidth, alignment: .leading)
+            HStack(spacing: Self.cellSpacing) {
+                ForEach(Array(week.slots.enumerated()), id: \.offset) { offset, slot in
+                    cell(slot)
+                        .frame(width: Self.cellWidth, height: cellHeight)
+                        .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: range)
+                        .scaleEffect(grown || reduceMotion ? 1 : 0.4)
+                        .opacity(grown ? 1 : 0)
+                        .animation(Motion.curve(grown, Motion.enter, delay: base + 0.04 + 0.025 * Double(index + offset)),
+                                   value: grown)
+                }
+            }
+            Spacer(minLength: 4)
+            if week.hasInRange {
+                let lead = byCost ? week.inRangeCost > 0 : week.inRangeTokens > 0
+                let figures = SpendText.figures(tokens: week.inRangeTokens, cost: week.inRangeCost, byCost: byCost)
+                // The lead figure sits in the lead column, under the list rows'.
+                HStack(spacing: 8) {
+                    Text(figures.other)
+                        .foregroundStyle(.secondary)
+                        .frame(width: SpendColumn.other, alignment: .trailing)
+                    Text(figures.lead)
+                        .fontWeight(lead ? .semibold : .regular)
+                        .frame(width: SpendColumn.lead, alignment: .trailing)
+                }
+                .font(.system(size: 11.5))
+                .opacity(lead ? 1 : 0.45)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cell(_ slot: SpendCalendar.Slot) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 4)
+        switch slot {
+        case .empty:
+            Color.clear
+        case .future:
+            shape.strokeBorder(Theme.hair, lineWidth: 0.5)
+        case .day(let day):
+            let value = day.value(byCost: byCost)
+            let intensity = value > 0 ? 0.22 + 0.78 * pow(value / peak, 0.7) : 0
+            let segments = day.segments(summary.providers, byCost: byCost)
+            let slit = segments.count > 1 ? palette.slit : 0
+            let inner = cellHeight - slit * CGFloat(segments.count - 1)
+            VStack(spacing: slit) {
+                ForEach(segments, id: \.provider) { segment in
+                    Rectangle()
+                        .fill(day.inRange ? palette.color(for: segment.provider) : Color.primary)
+                        .opacity(day.inRange ? intensity : intensity * 0.45)
+                        .frame(height: inner * segment.share)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .bottom)
+            .background(Theme.track)
+            .clipShape(shape)
+            .overlay {
+                if day.isToday {
+                    shape.strokeBorder(Color.primary.opacity(0.55), lineWidth: 1)
+                }
+            }
+            .contentShape(shape)
+            .onHover { inside in
+                if inside { hovered = day.id } else if hovered == day.id { hovered = nil }
+            }
+            .accessibilityElement()
+            .accessibilityLabel(day.readout(byCost: byCost))
+        }
+    }
+
+    private var readout: some View {
+        func amounts(tokens: Int, cost: Double) -> String { SpendText.amounts(tokens: tokens, cost: cost, byCost: byCost) }
+        return Group {
+            if let hovered, let day = summary.days.first(where: { $0.id == hovered }) {
+                Text(day.readout(byCost: byCost)).foregroundStyle(.secondary)
+            } else if range == .today {
+                let prior = summary.days.filter { !$0.inRange }
+                Text("Prior \(prior.count) days, in gray · "
+                    + amounts(tokens: prior.reduce(0) { $0 + $1.tokens }, cost: prior.reduce(0) { $0 + $1.cost }))
+            } else if let peak = summary.days.filter(\.inRange).max(by: { $0.value(byCost: byCost) < $1.value(byCost: byCost) }),
+                      peak.value(byCost: byCost) > 0 {
+                Text("Peak \(peak.dayLabel) · \(amounts(tokens: peak.tokens, cost: peak.cost))")
+            } else {
+                Text("No usage \(range.inPhrase) yet")
+            }
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(.tertiary)
     }
 
     private var weekdayLetters: [String] {
@@ -544,10 +637,6 @@ private struct BreakdownRows: View {
     let lists: [SpendBreakdown]
     let palette: SpendPalette
     @Environment(\.appSettings) private var settings
-    @Environment(\.panelRevealed) private var revealed
-    @Environment(\.chartFill) private var fill
-    /// The row whose name slides to show all of it.
-    @State private var hovered: String?
 
     /// Bars for rows that belong to no single provider.
     private static let neutral = Color.primary.opacity(0.4)
@@ -577,17 +666,21 @@ private struct BreakdownRows: View {
                 switch shown {
                 case .models:
                     ForEach(Array(summary.models.prefix(5).enumerated()), id: \.element.id) { index, model in
-                        row(model.id, model.displayName, tokens: model.tokens.total, cost: model.cost, help: model.model,
-                            bar: palette.color(for: model.provider)) {
+                        BreakdownRow(name: model.displayName, tokens: model.tokens.total, cost: model.cost,
+                                     fraction: fraction(tokens: model.tokens.total, cost: model.cost),
+                                     byCost: summary.leadsWithCost, help: model.model,
+                                     bar: palette.color(for: model.provider)) {
                             ProviderLogo(provider: model.provider, size: 12)
                         }
                         .reveal(after: Self.rowDelay(index))
                     }
                 case .projects:
                     ForEach(Array(summary.projects.enumerated()), id: \.element.id) { index, project in
-                        row(project.id, project.name, tokens: project.tokens.total, cost: project.cost,
-                            help: project.path.isEmpty ? "Smaller projects, temporary folders and sessions without a project folder" : project.path,
-                            bar: Self.neutral) {
+                        BreakdownRow(name: project.name, tokens: project.tokens.total, cost: project.cost,
+                                     fraction: fraction(tokens: project.tokens.total, cost: project.cost),
+                                     byCost: summary.leadsWithCost,
+                                     help: project.path.isEmpty ? "Smaller projects, temporary folders and sessions without a project folder" : project.path,
+                                     bar: Self.neutral) {
                             ProjectIcon(project: project)
                         }
                         .reveal(after: Self.rowDelay(index))
@@ -600,8 +693,10 @@ private struct BreakdownRows: View {
                 case .sources:
                     ForEach(Array(summary.sources.enumerated()), id: \.element.id) { index, source in
                         let provider = source.source.provider
-                        row(source.source.rawValue, source.source.displayName, tokens: source.tokens.total, cost: source.cost,
-                            help: source.source.displayName, bar: provider.map(palette.color) ?? Self.neutral) {
+                        BreakdownRow(name: source.source.displayName, tokens: source.tokens.total, cost: source.cost,
+                                     fraction: fraction(tokens: source.tokens.total, cost: source.cost),
+                                     byCost: summary.leadsWithCost, help: source.source.displayName,
+                                     bar: provider.map(palette.color) ?? Self.neutral) {
                             if let provider {
                                 ProviderLogo(provider: provider, size: 12)
                             } else {
@@ -623,16 +718,30 @@ private struct BreakdownRows: View {
     private func fraction(tokens: Int, cost: Double) -> Double {
         summary.leadsWithCost ? cost / summary.cost : Double(tokens) / Double(max(summary.tokens.total, 1))
     }
+}
 
-    private func row<Icon: View>(_ id: String, _ name: String, tokens: Int, cost: Double, help: String, bar: Color,
-                                 @ViewBuilder icon: () -> Icon) -> some View {
-        let fraction = fraction(tokens: tokens, cost: cost)
-        let figures = SpendText.figures(tokens: tokens, cost: cost, byCost: summary.leadsWithCost)
-        return VStack(alignment: .leading, spacing: 2) {
+/// One ranked breakdown row with its own hover state so sliding one label never re-evaluates sibling rows.
+private struct BreakdownRow<Icon: View>: View {
+    let name: String
+    let tokens: Int
+    let cost: Double
+    let fraction: Double
+    let byCost: Bool
+    let help: String
+    let bar: Color
+    @ViewBuilder let icon: () -> Icon
+
+    @State private var hovering = false
+    @Environment(\.panelRevealed) private var revealed
+    @Environment(\.chartFill) private var fill
+
+    var body: some View {
+        let figures = SpendText.figures(tokens: tokens, cost: cost, byCost: byCost)
+        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 icon()
                     .frame(width: 14)
-                SlidingLabel(text: name, sliding: hovered == id && revealed)
+                SlidingLabel(text: name, sliding: hovering && revealed)
                     .fontWeight(.medium)
                 Spacer(minLength: 6)
                 HStack(spacing: 0) {
@@ -663,9 +772,7 @@ private struct BreakdownRows: View {
         .font(.system(size: 12.5))
         .frame(height: 26, alignment: .top)
         .contentShape(.rect)
-        .onHover { inside in
-            if inside { hovered = id } else if hovered == id { hovered = nil }
-        }
+        .onHover { hovering = $0 }
         .help(help)
         .accessibilityElement(children: .combine)
     }
@@ -758,12 +865,13 @@ private struct ProviderShare: View {
                 switch phase {
                 case .active(let point):
                     var edge = 0.0
-                    hovered = slices.first { slice in
+                    let next = slices.first { slice in
                         edge += slice.share
                         return point.x / width < edge
                     }?.provider
+                    if hovered != next { hovered = next }
                 case .ended:
-                    hovered = nil
+                    if hovered != nil { hovered = nil }
                 }
             }
             legend(totals, byCost: byCost)
@@ -892,8 +1000,6 @@ private func mixNote(_ tokens: TokenCounts) -> String {
 }
 
 private extension SpendSummary {
-    var hasChartUsage: Bool { days.contains { $0.tokens > 0 } }
-
     /// A provider's in-range cost, or its tokens.
     func total(for provider: ProviderID, byCost: Bool) -> Double {
         days.filter(\.inRange).reduce(0) { sum, day in
@@ -908,12 +1014,6 @@ private extension SpendRange {
 }
 
 private extension DaySpend {
-    var dayLabel: String {
-        Calendar.current.isDateInToday(day) ? "Today" : day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
-    }
-
-    var shortDate: String { day.formatted(.dateTime.month(.abbreviated).day()) }
-
     func readout(byCost: Bool) -> String { "\(dayLabel) · \(SpendText.amounts(tokens: tokens, cost: cost, byCost: byCost))" }
 
     /// What the charts size and shade a day by: its cost, or its tokens when nothing charted has a price.

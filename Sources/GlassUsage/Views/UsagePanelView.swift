@@ -13,18 +13,16 @@ struct UsagePanelView: View {
     static let resize = Animation.easeInOut(duration: GlassPanel.resizeDuration)
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 15)) { context in
-            Group {
-                if model.showingSettings {
-                    SettingsView(store: store, updater: updater, menuBarHidden: model.menuBarItemHidden,
-                                 isModalOpen: $model.isModalOpen,
-                                 onBack: { model.showingSettings = false }, onQuit: onQuit)
-                } else {
-                    main(now: context.date)
-                }
+        Group {
+            if model.showingSettings {
+                SettingsView(store: store, updater: updater, menuBarHidden: model.menuBarItemHidden,
+                             isModalOpen: $model.isModalOpen,
+                             onBack: { model.showingSettings = false }, onQuit: onQuit)
+            } else {
+                main
             }
-            .transition(.opacity)
         }
+        .transition(.opacity)
         .environment(\.panelRevealed, model.revealed)
         .environment(\.chartFill, store.settings.chartFill)
         .padding(.horizontal, 16)
@@ -34,80 +32,91 @@ struct UsagePanelView: View {
         .fixedSize(horizontal: false, vertical: true)
         .font(.system(size: 13))
         .animation(Self.resize, value: model.showingSettings)
-        .animation(Self.resize, value: model.range)
-        .animation(Self.resize, value: model.breakdown)
         .onGeometryChange(for: CGSize.self, of: \.size) { onSizeChange($0) }
     }
 
-    private func main(now: Date) -> some View {
+    private var main: some View {
         let settings = store.settings
         // In the menu bar's order, so the provider it leads with heads the panel.
         let providers = settings.panelProviders
-        let summary = SpendSummary(reports: providers.compactMap { store.localReports[$0] }, range: model.range,
-                                   unit: settings.spendUnit)
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                if let first = providers.first {
-                    let accounts = settings.accounts(for: first)
-                    let active = settings.activeAccount(for: first)
-                    ProviderTitle(provider: first,
-                                  accountLabel: accounts.count > 1 ? active.displayLabel : nil,
-                                  accountDetail: accounts.count > 1 ? active.sourceSummary : nil,
-                                  state: store.state(forAccount: active.id), now: now)
-                }
-                Spacer(minLength: 4)
-                // Only once the reading is as old as the menu bar glyph's dimming; the spinning button covers refreshes.
-                if !store.isRefreshing, store.lastRefresh.map({ now.timeIntervalSince($0) > StatusIcon.staleAfter }) ?? true {
-                    Text(Format.ago(store.lastRefresh, now: now))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                        .help(store.lastRefresh.map { "Last refreshed \(Format.clock($0, now: now))" } ?? "")
-                }
-                IconButton(symbol: "arrow.clockwise",
-                           help: "Refresh (⌘R)" + (store.lastRefresh.map { ". Last refreshed \(Format.clock($0, now: now))" } ?? ""),
-                           spinning: store.isRefreshing) {
-                    Task { await store.refresh() }
-                }
-                .disabled(store.isRefreshing)
-                IconButton(symbol: "dollarsign.circle", help: settings.showSpend ? "Hide token spend" : "Show token spend",
-                           active: settings.showSpend) {
-                    withAnimation(Self.resize) { settings.showSpend.toggle() }
-                }
-                IconButton(symbol: "gearshape", help: updater.availableVersion == nil ? "Settings (⌘,)" : "Settings (⌘,): update available") {
-                    model.showingSettings = true
-                }
-                .overlay(alignment: .topTrailing) {
-                    if updater.availableVersion != nil {
-                        Circle().fill(Theme.good).frame(width: 6, height: 6).offset(x: -3, y: 3)
+            // Only the header's age readout and LimitsSection depend on the wall clock; pause completely while
+            // the panel is closed or showing Settings so zero timers fire in the background.
+            TimelineView(.animation(minimumInterval: 15, paused: !model.revealed || model.showingSettings)) { context in
+                let now = context.date
+                VStack(alignment: .leading, spacing: 0) {
+                    header(now: now, providers: providers, settings: settings)
+                    if providers.isEmpty {
+                        Text("Turn on a provider in Settings.")
+                            .font(.system(size: 12)).foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 24)
+                            .reveal(after: Motion.step)
+                    } else {
+                        LimitsSection(store: store, providers: providers, now: now)
                     }
                 }
             }
-            .frame(height: 28)
-            .reveal(after: 0)
-            // Above the limits below it, which the title's warning card rolls out over.
             .zIndex(1)
 
-            if providers.isEmpty {
-                Text("Turn on a provider in Settings.")
-                    .font(.system(size: 12)).foregroundStyle(.tertiary)
-                    .frame(maxWidth: .infinity).padding(.vertical, 24)
-                    .reveal(after: Motion.step)
-            } else {
-                LimitsSection(store: store, providers: providers, now: now)
-                if settings.showSpend {
-                    SpendSection(summary: summary, range: $model.range, breakdown: $model.breakdown,
-                                 style: settings.spendView, colors: settings.spendColors, lists: settings.shownSpendLists,
-                                 isLoading: store.localReports.isEmpty)
-                        .environment(\.appSettings, settings)
-                        // The same gap as between providers, so every block sits the same distance apart.
-                        .padding(.top, 9)
-                        .reveal(after: Motion.step * Double(providers.count + 1))
-                        .transition(.opacity)
+            if !providers.isEmpty, settings.showSpend {
+                let summary = store.spendSummary(providers: providers, range: model.range, unit: settings.spendUnit)
+                SpendSection(summary: summary, range: $model.range, breakdown: $model.breakdown,
+                             style: settings.spendView, colors: settings.spendColors, lists: settings.shownSpendLists,
+                             isLoading: store.localReports.isEmpty)
+                    .environment(\.appSettings, settings)
+                    // The same gap as between providers, so every block sits the same distance apart.
+                    .padding(.top, 9)
+                    .reveal(after: Motion.step * Double(providers.count + 1))
+                    .transition(.opacity)
+                    .animation(Self.resize, value: model.range)
+                    .animation(Self.resize, value: model.breakdown)
+            }
+        }
+    }
+
+    private func header(now: Date, providers: [ProviderID], settings: AppSettings) -> some View {
+        HStack(spacing: 6) {
+            if let first = providers.first {
+                let accounts = settings.accounts(for: first)
+                let active = settings.activeAccount(for: first)
+                ProviderTitle(provider: first,
+                              accountLabel: accounts.count > 1 ? active.displayLabel : nil,
+                              accountDetail: accounts.count > 1 ? active.sourceSummary : nil,
+                              state: store.state(forAccount: active.id), now: now)
+            }
+            Spacer(minLength: 4)
+            // Only once the reading is as old as the menu bar glyph's dimming; the spinning button covers refreshes.
+            if !store.isRefreshing, store.lastRefresh.map({ now.timeIntervalSince($0) > StatusIcon.staleAfter }) ?? true {
+                Text(Format.ago(store.lastRefresh, now: now))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                    .help(store.lastRefresh.map { "Last refreshed \(Format.clock($0, now: now))" } ?? "")
+            }
+            IconButton(symbol: "arrow.clockwise",
+                       help: "Refresh (⌘R)" + (store.lastRefresh.map { ". Last refreshed \(Format.clock($0, now: now))" } ?? ""),
+                       spinning: store.isRefreshing) {
+                Task { await store.refresh() }
+            }
+            .disabled(store.isRefreshing)
+            IconButton(symbol: "dollarsign.circle", help: settings.showSpend ? "Hide token spend" : "Show token spend",
+                       active: settings.showSpend) {
+                withAnimation(Self.resize) { settings.showSpend.toggle() }
+            }
+            IconButton(symbol: "gearshape", help: updater.availableVersion == nil ? "Settings (⌘,)" : "Settings (⌘,): update available") {
+                model.showingSettings = true
+            }
+            .overlay(alignment: .topTrailing) {
+                if updater.availableVersion != nil {
+                    Circle().fill(Theme.good).frame(width: 6, height: 6).offset(x: -3, y: 3)
                 }
             }
         }
+        .frame(height: 28)
+        .reveal(after: 0)
+        // Above the limits below it, which the title's warning card rolls out over.
+        .zIndex(1)
     }
 }
 
@@ -594,17 +603,18 @@ private struct LimitRing: View {
             .font(.system(size: 12))
             .swapLine(0, shown: shown)
             if let reset = window.resetsAt {
+                let fullClock = Format.clock(reset, now: now)
                 Text(Format.until(reset, now: now))
                     .font(.system(size: 15.5, weight: .semibold))
                     .swapLine(1, shown: shown)
                 // The full tag when the column has room, else a shorter one; the tooltip always has it all.
                 ViewThatFits(in: .horizontal) {
-                    Text(Format.clock(reset, now: now))
+                    Text(fullClock)
                     Text(Format.clock(reset, now: now, compact: true))
                 }
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
-                .help(Format.clock(reset, now: now))
+                .help(fullClock)
                 .swapLine(2, shown: shown)
             }
         }

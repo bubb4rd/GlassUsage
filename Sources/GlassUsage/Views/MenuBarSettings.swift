@@ -67,8 +67,9 @@ extension SettingsView {
         let presets = layout.presets(tracked: tracked, accounts: settings.accountsByProvider)
         func isPreset(_ candidate: MenuBarLayout) -> Bool { presets.contains { $0.layout == candidate } }
         let custom = isPreset(layout) ? settings.customMenuBarLayout.flatMap { isPreset($0) ? nil : $0 } : layout
-        let tiles: [(label: String, layout: MenuBarLayout)] =
-            presets.map { ($0.preset.label, $0.layout) } + (custom.map { [("Custom", $0)] } ?? [])
+        let tiles: [(label: String, layout: MenuBarLayout, image: NSImage)] =
+            (presets.map { ($0.preset.label, $0.layout) } + (custom.map { [("Custom", $0)] } ?? []))
+                .map { ($0.0, $0.1, StatusIcon.image(store.menuBarIcons($0.1))) }
 
         return VStack(alignment: .leading, spacing: 0) {
             Text("Rings")
@@ -79,11 +80,15 @@ extension SettingsView {
             // One row: full size when it fits, a little smaller when it doesn't, and wrapping only when even the
             // smaller tiles are too wide (a wide custom layout).
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { ForEach(tiles, id: \.label) { ringTile($0.label, $0.layout, selected: $0.layout == layout) } }
-                HStack(spacing: 4) {
-                    ForEach(tiles, id: \.label) { ringTile($0.label, $0.layout, selected: $0.layout == layout, scale: 0.8) }
+                HStack(spacing: 6) {
+                    ForEach(tiles, id: \.label) { ringTile($0.label, $0.layout, image: $0.image, selected: $0.layout == layout) }
                 }
-                FlowLayout { ForEach(tiles, id: \.label) { ringTile($0.label, $0.layout, selected: $0.layout == layout) } }
+                HStack(spacing: 4) {
+                    ForEach(tiles, id: \.label) { ringTile($0.label, $0.layout, image: $0.image, selected: $0.layout == layout, scale: 0.8) }
+                }
+                FlowLayout {
+                    ForEach(tiles, id: \.label) { ringTile($0.label, $0.layout, image: $0.image, selected: $0.layout == layout) }
+                }
             }
             .padding(8)
         }
@@ -91,9 +96,8 @@ extension SettingsView {
     }
 
     /// `scale` shrinks the slice of menu bar with its padding, for a row that doesn't fit at full size.
-    private func ringTile(_ label: String, _ layout: MenuBarLayout, selected: Bool, scale: CGFloat = 1) -> some View {
+    private func ringTile(_ label: String, _ layout: MenuBarLayout, image: NSImage, selected: Bool, scale: CGFloat = 1) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9 * scale)
-        let image = StatusIcon.image(store.menuBarIcons(layout))
         return Button {
             store.settings.menuBarLayout = layout
             select(nil)

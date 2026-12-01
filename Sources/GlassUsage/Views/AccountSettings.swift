@@ -18,11 +18,11 @@ extension SettingsView {
                     if addingAccount {
                         addProvider = settings.enabledProviders.first ?? .claude
                         newAccountLabel = ""
-                        discoveredProfiles = ProfileDiscovery.discover(existing: settings.accounts)
                     } else {
                         renamingAccountID = nil
                     }
                 }
+                if addingAccount { refreshDiscoveredProfiles() }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: addingAccount ? "checkmark" : "plus")
@@ -99,8 +99,8 @@ extension SettingsView {
                 withAnimation(UsagePanelView.resize) {
                     if renamingAccountID == account.id { renamingAccountID = nil }
                     store.removeAccount(account)
-                    discoveredProfiles = ProfileDiscovery.discover(existing: store.settings.accounts)
                 }
+                if addingAccount { refreshDiscoveredProfiles() }
             }
         )
     }
@@ -186,8 +186,9 @@ extension SettingsView {
                             Button {
                                 withAnimation(UsagePanelView.resize) {
                                     store.addLinkedAccount(provider: candidate.provider, label: candidate.label, path: candidate.path)
-                                    discoveredProfiles = ProfileDiscovery.discover(existing: store.settings.accounts)
+                                    discoveredProfiles.removeAll { $0.id == candidate.id }
                                 }
+                                refreshDiscoveredProfiles()
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "plus").font(.system(size: 8.5, weight: .bold)).foregroundStyle(.secondary)
@@ -240,8 +241,22 @@ extension SettingsView {
                 withAnimation(UsagePanelView.resize) {
                     store.addLinkedAccount(provider: provider, label: label, path: url.path)
                     newAccountLabel = ""
-                    discoveredProfiles = ProfileDiscovery.discover(existing: store.settings.accounts)
                 }
+                refreshDiscoveredProfiles()
+            }
+        }
+    }
+
+    /// Scans local CLI and T3 Code profile directories off the main actor so opening or editing accounts
+    /// never stalls the panel's resize animation.
+    private func refreshDiscoveredProfiles() {
+        let existing = store.settings.accounts
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                ProfileDiscovery.discover(existing: existing)
+            }.value
+            withAnimation(UsagePanelView.resize) {
+                discoveredProfiles = found
             }
         }
     }

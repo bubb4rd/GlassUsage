@@ -33,14 +33,14 @@ nonisolated enum AntigravityLogs {
         t3HomeDirectory.appending(path: "scratch").standardizedFileURL.path
     }
 
-    /// The Antigravity CLI, desktop app and IDE share one conversation format, each in its own app data folder
-    /// (`~/.gemini/antigravity-backup` only holds copies). Plus every T3 Code Antigravity account.
-    static func conversationDirectories() -> [URL] {
-        let gemini = URL.homeDirectory.appending(path: ".gemini", directoryHint: .isDirectory)
-        var directories = ["antigravity-cli", "antigravity", "antigravity-ide"].map {
+    /// The Antigravity CLI, ACP runtime, desktop app and IDE share one conversation format, each in its own app
+    /// data folder (`~/.gemini/antigravity-backup` only holds copies). Plus every T3 Code Antigravity account.
+    static func conversationDirectories(home: URL = URL.homeDirectory, t3Profiles: URL = t3ProfilesDirectory) -> [URL] {
+        let gemini = home.appending(path: ".gemini", directoryHint: .isDirectory)
+        var directories = ["antigravity-cli", "antigravity-acp", "antigravity", "antigravity-ide"].map {
             gemini.appending(path: "\($0)/conversations", directoryHint: .isDirectory)
         }
-        let profiles = (try? FileManager.default.contentsOfDirectory(at: t3ProfilesDirectory, includingPropertiesForKeys: nil)) ?? []
+        let profiles = (try? FileManager.default.contentsOfDirectory(at: t3Profiles, includingPropertiesForKeys: nil)) ?? []
         for profile in profiles {
             directories.append(profile.appending(path: "antigravity-acp/conversations", directoryHint: .isDirectory))
         }
@@ -82,25 +82,31 @@ nonisolated enum AntigravityLogs {
         query(db, "SELECT name FROM sqlite_master WHERE type = 'table'") { row in
             if let name = sqlite3_column_text(row, 0) { tables.insert(String(cString: name)) }
         }
+        var nameCache: [ModelNameKey: String?] = [:]
         var generations: [(idx: Int64, metadata: Metadata)] = []
         if tables.contains("gen_metadata") {
             query(db, "SELECT idx, data FROM gen_metadata ORDER BY idx") { row in
-                if let metadata = generation(blob(row, 1)) { generations.append((sqlite3_column_int64(row, 0), metadata)) }
+                if let metadata = generation(blob(row, 1), nameCache: &nameCache) {
+                    generations.append((sqlite3_column_int64(row, 0), metadata))
+                }
             }
         }
         var steps: [(idx: Int64, metadata: Metadata)] = []
         if tables.contains("steps") {
             query(db, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx") { row in
-                if let metadata = step(blob(row, 1)) { steps.append((sqlite3_column_int64(row, 0), metadata)) }
+                if let metadata = step(blob(row, 1), nameCache: &nameCache) {
+                    steps.append((sqlite3_column_int64(row, 0), metadata))
+                }
             }
         }
         var conversationTime: Date?
         var project: String?
         if tables.contains("trajectory_metadata_blob") {
+            let attachmentsPath = t3AttachmentsPath
             query(db, "SELECT data FROM trajectory_metadata_blob") { row in
                 let metadata = ProtoMessage(blob(row, 0))
-                conversationTime = conversationTime ?? metadata.message(2).flatMap(timestamp)
-                project = project ?? workspace(metadata)
+                if conversationTime == nil { conversationTime = metadata.message(2).flatMap(timestamp) }
+                if project == nil { project = workspace(metadata, attachmentsPath: attachmentsPath) }
             }
         }
         conversationTime = conversationTime
@@ -137,53 +143,207 @@ nonisolated enum AntigravityLogs {
         return entries
     }
 
+    private struct ModelNameKey: Hashable {
+        let id: String?
+        let name: String?
+        let placeholder: String?
+    }
+
+    private static func cachedModelName(id: String?, name: String?, placeholder: String? = nil,
+                                        cache: inout [ModelNameKey: String?]) -> String? {
+        let key = ModelNameKey(id: id, name: name, placeholder: placeholder)
+        if let existing = cache[key] { return existing }
+        let resolved = modelName(id: id, name: name, placeholder: placeholder)
+        cache[key] = .some(resolved)
+        return resolved
+    }
+
     /// The folder a conversation ran in, from its `trajectory_metadata_blob` row.
     /// Field 7 (and fallback 1[].1) can repeat when a host mounts an auxiliary folder such as T3 Code's
     /// `userdata/attachments` alongside the project; take the first real project folder.
     static func workspace(_ metadata: ProtoMessage, attachmentsPath: String = t3AttachmentsPath) -> String? {
-        let uris = metadata.strings(7) + metadata.messages(1).compactMap { $0.string(1) }
-        let paths = uris.compactMap { uri -> String? in
-            guard let url = URL(string: uri), url.isFileURL else { return nil }
-            return url.standardizedFileURL.path
+        var directURIs: [String] = []
+        var fallbackURIs: [String] = []
+        metadata.forEach { field, value in
+            guard case .bytes(let slice) = value else { return }
+            if field == 7 {
+                if !slice.isEmpty { directURIs.append(String(decoding: slice, as: UTF8.self)) }
+            } else if field == 1 {
+                if let uri = ProtoMessage(slice).string(1) { fallbackURIs.append(uri) }
+            }
         }
-        return paths.first { $0 != attachmentsPath && !$0.hasPrefix(attachmentsPath + "/") }
+        let prefix = attachmentsPath + "/"
+        for uri in directURIs + fallbackURIs {
+            guard let url = URL(string: uri), url.isFileURL else { continue }
+            let path = url.standardizedFileURL.path
+            if path != attachmentsPath && !path.hasPrefix(prefix) { return path }
+        }
+        return nil
     }
 
     /// One `gen_metadata.data` blob.
     static func generation(_ blob: ArraySlice<UInt8>) -> Metadata? {
+        var cache: [ModelNameKey: String?] = [:]
+        return generation(blob, nameCache: &cache)
+    }
+
+    private static func generation(_ blob: ArraySlice<UInt8>, nameCache: inout [ModelNameKey: String?]) -> Metadata? {
         guard let call = ProtoMessage(blob).message(1) else { return nil }
-        let placeholder = call.messages(20).first { $0.string(1) == "model_enum" }?.string(2)
-        let model = modelName(id: call.string(19), name: call.string(21), placeholder: placeholder)
-        let modelID = call.int(3) != 0 ? call.int(3) : call.message(4)?.int(1) ?? 0
-        let lastStep = call.messages(20).first { $0.string(1) == "last_step_index" }?.string(2).flatMap { Int($0) }
-        return Metadata(records: records(call, usage: 4, retries: 17, modelID: modelID, model: model),
-                        at: call.message(9)?.message(4).flatMap(timestamp), lastStepIndex: lastStep,
-                        modelID: modelID, model: model)
+        var modelID3 = 0
+        var lastField4: ArraySlice<UInt8>?
+        var usageBlobs: [ArraySlice<UInt8>] = []
+        var retryBlobs: [ArraySlice<UInt8>] = []
+        var timeContainer: ArraySlice<UInt8>?
+        var modelIDStr: ArraySlice<UInt8>?
+        var modelNameStr: ArraySlice<UInt8>?
+        var placeholder: String?
+        var lastStep: Int?
+
+        call.forEach { field, value in
+            switch (field, value) {
+            case (3, .varint(let v)):
+                modelID3 = Int(truncatingIfNeeded: v)
+            case (4, .bytes(let b)):
+                lastField4 = b
+                usageBlobs.append(b)
+            case (9, .bytes(let b)):
+                timeContainer = b
+            case (17, .bytes(let b)):
+                retryBlobs.append(b)
+            case (19, .bytes(let b)):
+                modelIDStr = b
+            case (20, .bytes(let b)):
+                if placeholder == nil || lastStep == nil {
+                    var labelKey: ArraySlice<UInt8>?
+                    var labelVal: ArraySlice<UInt8>?
+                    ProtoMessage(b).forEach { lf, lv in
+                        guard case .bytes(let lb) = lv else { return }
+                        if lf == 1 { labelKey = lb } else if lf == 2 { labelVal = lb }
+                    }
+                    if let lk = labelKey, let lv = labelVal, !lv.isEmpty {
+                        let keyStr = String(decoding: lk, as: UTF8.self)
+                        if placeholder == nil, keyStr == "model_enum" {
+                            placeholder = String(decoding: lv, as: UTF8.self)
+                        } else if lastStep == nil, keyStr == "last_step_index" {
+                            lastStep = Int(String(decoding: lv, as: UTF8.self))
+                        }
+                    }
+                }
+            case (21, .bytes(let b)):
+                modelNameStr = b
+            default:
+                break
+            }
+        }
+
+        let idStr = modelIDStr.flatMap { $0.isEmpty ? nil : String(decoding: $0, as: UTF8.self) }
+        let nameStr = modelNameStr.flatMap { $0.isEmpty ? nil : String(decoding: $0, as: UTF8.self) }
+        let model = cachedModelName(id: idStr, name: nameStr, placeholder: placeholder, cache: &nameCache)
+        let modelID = modelID3 != 0 ? modelID3 : (lastField4.map { ProtoMessage($0).int(1) } ?? 0)
+        let at = timeContainer.flatMap { ProtoMessage($0).message(4) }.flatMap(timestamp)
+        return Metadata(records: decodeRecords(usageBlobs: usageBlobs, retryBlobs: retryBlobs, modelID: modelID, model: model),
+                        at: at, lastStepIndex: lastStep, modelID: modelID, model: model)
     }
 
     /// One `steps.metadata` blob.
     static func step(_ blob: ArraySlice<UInt8>) -> Metadata? {
-        let step = ProtoMessage(blob)
-        let info = step.message(24)
-        let model = modelName(id: info?.string(12), name: info?.string(8))
-        let modelID = info?.int(1) ?? 0
-        return Metadata(records: records(step, usage: 9, retries: 28, modelID: modelID, model: model),
-                        at: (step.message(8) ?? step.message(1)).flatMap(timestamp), lastStepIndex: nil,
-                        modelID: modelID, model: model)
+        var cache: [ModelNameKey: String?] = [:]
+        return step(blob, nameCache: &cache)
     }
 
-    private static func records(_ row: ProtoMessage, usage: Int, retries: Int, modelID: Int, model: String?) -> [Record] {
-        let usages = row.messages(usage) + row.messages(retries).compactMap { $0.message(2) }
-        return usages.compactMap { usage in
-            // Output includes thinking; take the parts' sum when a runtime reports only those.
-            let tokens = TokenCounts(input: usage.int(2), output: max(usage.int(3), usage.int(9) + usage.int(10)),
-                                     cacheRead: usage.int(5), cacheWrite: usage.int(4))
-            guard tokens.total > 0 else { return nil }
-            let usageModel = usage.int(1)
-            return Record(id: usage.string(11) ?? usage.string(12) ?? usage.string(7),
-                          modelID: usageModel != 0 ? usageModel : modelID,
-                          model: usageModel == 0 || usageModel == modelID ? model : nil, tokens: tokens)
+    private static func step(_ blob: ArraySlice<UInt8>, nameCache: inout [ModelNameKey: String?]) -> Metadata? {
+        var time1: ArraySlice<UInt8>?
+        var time8: ArraySlice<UInt8>?
+        var usageBlobs: [ArraySlice<UInt8>] = []
+        var retryBlobs: [ArraySlice<UInt8>] = []
+        var infoBlob: ArraySlice<UInt8>?
+
+        ProtoMessage(blob).forEach { field, value in
+            guard case .bytes(let b) = value else { return }
+            switch field {
+            case 1: time1 = b
+            case 8: time8 = b
+            case 9: usageBlobs.append(b)
+            case 24: infoBlob = b
+            case 28: retryBlobs.append(b)
+            default: break
+            }
         }
+
+        var modelID = 0
+        var idBytes: ArraySlice<UInt8>?
+        var nameBytes: ArraySlice<UInt8>?
+        if let infoBlob {
+            ProtoMessage(infoBlob).forEach { field, value in
+                switch (field, value) {
+                case (1, .varint(let v)): modelID = Int(truncatingIfNeeded: v)
+                case (8, .bytes(let b)): nameBytes = b
+                case (12, .bytes(let b)): idBytes = b
+                default: break
+                }
+            }
+        }
+        let idStr = idBytes.flatMap { $0.isEmpty ? nil : String(decoding: $0, as: UTF8.self) }
+        let nameStr = nameBytes.flatMap { $0.isEmpty ? nil : String(decoding: $0, as: UTF8.self) }
+        let model = cachedModelName(id: idStr, name: nameStr, cache: &nameCache)
+        let at = (time8 ?? time1).flatMap { timestamp(ProtoMessage($0)) }
+        return Metadata(records: decodeRecords(usageBlobs: usageBlobs, retryBlobs: retryBlobs, modelID: modelID, model: model),
+                        at: at, lastStepIndex: nil, modelID: modelID, model: model)
+    }
+
+    private static func decodeRecords(usageBlobs: [ArraySlice<UInt8>], retryBlobs: [ArraySlice<UInt8>],
+                                      modelID: Int, model: String?) -> [Record] {
+        var result: [Record] = []
+        result.reserveCapacity(usageBlobs.count + retryBlobs.count)
+
+        func appendUsage(_ slice: ArraySlice<UInt8>) {
+            var usageModel = 0
+            var input = 0
+            var output3 = 0
+            var cacheWrite = 0
+            var cacheRead = 0
+            var output9 = 0
+            var output10 = 0
+            var id7: ArraySlice<UInt8>?
+            var id11: ArraySlice<UInt8>?
+            var id12: ArraySlice<UInt8>?
+
+            ProtoMessage(slice).forEach { field, value in
+                switch (field, value) {
+                case (1, .varint(let v)): usageModel = Int(truncatingIfNeeded: v)
+                case (2, .varint(let v)): input = Int(truncatingIfNeeded: v)
+                case (3, .varint(let v)): output3 = Int(truncatingIfNeeded: v)
+                case (4, .varint(let v)): cacheWrite = Int(truncatingIfNeeded: v)
+                case (5, .varint(let v)): cacheRead = Int(truncatingIfNeeded: v)
+                case (7, .bytes(let b)): id7 = b
+                case (9, .varint(let v)): output9 = Int(truncatingIfNeeded: v)
+                case (10, .varint(let v)): output10 = Int(truncatingIfNeeded: v)
+                case (11, .bytes(let b)): id11 = b
+                case (12, .bytes(let b)): id12 = b
+                default: break
+                }
+            }
+            // Output includes thinking; take the parts' sum when a runtime reports only those.
+            let tokens = TokenCounts(input: input, output: max(output3, output9 + output10),
+                                     cacheRead: cacheRead, cacheWrite: cacheWrite)
+            guard tokens.total > 0 else { return }
+            let idSlice = [id11, id12, id7].compactMap { $0 }.first { !$0.isEmpty }
+            let id = idSlice.map { String(decoding: $0, as: UTF8.self) }
+            result.append(Record(id: id,
+                                 modelID: usageModel != 0 ? usageModel : modelID,
+                                 model: usageModel == 0 || usageModel == modelID ? model : nil,
+                                 tokens: tokens))
+        }
+
+        for blob in usageBlobs { appendUsage(blob) }
+        for retry in retryBlobs {
+            var nested: ArraySlice<UInt8>?
+            ProtoMessage(retry).forEach { field, value in
+                if field == 2, case .bytes(let b) = value { nested = b }
+            }
+            if let nested { appendUsage(nested) }
+        }
+        return result
     }
 
     /// Prefers a catalog-style id ("gemini-3.8-flash-n") and falls back to the display name
@@ -217,8 +377,14 @@ nonisolated enum AntigravityLogs {
     ]
 
     private static func timestamp(_ stamp: ProtoMessage) -> Date? {
-        guard let seconds = stamp.varint(1), seconds > 0 else { return nil }
-        return Date(timeIntervalSince1970: Double(seconds) + Double(stamp.varint(2) ?? 0) / 1e9)
+        var seconds: UInt64?
+        var nanos: UInt64 = 0
+        stamp.forEach { field, value in
+            guard case .varint(let v) = value else { return }
+            if field == 1 { seconds = v } else if field == 2 { nanos = v }
+        }
+        guard let seconds, seconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(seconds) + Double(nanos) / 1e9)
     }
 
     // MARK: SQLite

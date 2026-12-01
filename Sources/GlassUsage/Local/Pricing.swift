@@ -47,17 +47,28 @@ nonisolated struct PricingTable: Codable, Sendable {
     private static var cacheURL: URL { AppPaths.supportDirectory.appending(path: "pricing.json") }
     private static let maxAge: TimeInterval = 24 * 3600
 
-    static func load() async -> PricingTable {
+    /// Returns the cached catalog (or built-in fallback) immediately without network I/O, plus whether a
+    /// background refresh is needed.
+    static func loadCached(now: Date = .now) -> (table: PricingTable, needsRefresh: Bool) {
         let cached = (try? Data(contentsOf: cacheURL)).flatMap { try? JSONDecoder().decode(PricingTable.self, from: $0) }
-        if let cached, let fetched = cached.fetchedAt, Date.now.timeIntervalSince(fetched) < maxAge {
-            return cached
+        if let cached, let fetched = cached.fetchedAt, now.timeIntervalSince(fetched) < maxAge {
+            return (cached, false)
         }
-        if let fresh = try? await fetchCatalog() {
-            try? FileManager.default.createDirectory(at: AppPaths.supportDirectory, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(fresh).write(to: cacheURL, options: .atomic)
-            return fresh
-        }
-        return cached ?? builtIn
+        return (cached ?? builtIn, true)
+    }
+
+    /// Fetches the latest LiteLLM catalog and writes it to disk, returning nil if unreachable.
+    static func fetchAndCache() async -> PricingTable? {
+        guard let fresh = try? await fetchCatalog() else { return nil }
+        try? FileManager.default.createDirectory(at: AppPaths.supportDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(fresh).write(to: cacheURL, options: .atomic)
+        return fresh
+    }
+
+    static func load() async -> PricingTable {
+        let (table, needsRefresh) = loadCached()
+        if !needsRefresh { return table }
+        return await fetchAndCache() ?? table
     }
 
     private static func fetchCatalog() async throws -> PricingTable {

@@ -214,6 +214,30 @@ import Testing
         #expect(AntigravityLogs.workspace(ProtoMessage(ArraySlice(attachmentsOnly)), attachmentsPath: attachments) == nil)
     }
 
+    @Test func antigravityConversationDirectoriesIncludeACP() throws {
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appending(path: "glassusage-agy-dirs-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let t3Profiles = root.appending(path: ".t3/userdata/providers/antigravity", directoryHint: .isDirectory)
+        let t3Account = t3Profiles.appending(path: "acct1", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: t3Account, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func normalize(_ url: URL) -> String {
+            let path = url.standardizedFileURL.path
+            return path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : path
+        }
+        let paths = AntigravityLogs.conversationDirectories(home: root, t3Profiles: t3Profiles).map(normalize)
+        let base = normalize(root)
+        #expect(paths == [
+            "\(base)/.gemini/antigravity-cli/conversations",
+            "\(base)/.gemini/antigravity-acp/conversations",
+            "\(base)/.gemini/antigravity/conversations",
+            "\(base)/.gemini/antigravity-ide/conversations",
+            "\(base)/.t3/userdata/providers/antigravity/acct1/antigravity-acp/conversations",
+        ])
+    }
+
     @Test func museModelsPriceWithoutTheCatalog() throws {
         let price = try #require(PricingTable.builtIn.price(for: "muse-spark-1.3-contributor"))
         #expect(price.input == 0.1 / 1e6, "contributor must not fall back to the 12x pricier base model")
@@ -269,4 +293,43 @@ import Testing
         #expect(HTTP.retryDate("Wed, 21 Oct 2026 07:28:00 GMT", now: now) == Date(timeIntervalSince1970: 1_792_567_680))
         #expect(HTTP.retryDate(nil, now: now) == nil)
     }
+
+    @Test func isoDateParsesOffsetsFractionalSecondsAndLeapDays() throws {
+        let valid = [
+            "2026-11-16T22:00:00Z",
+            "2026-11-16T22:00:00z",
+            "2026-11-16T22:00:00.123Z",
+            "2026-11-16T22:00:00.123456+00:00",
+            "2026-11-16T22:00:00.987654321-06:00",
+            "2026-07-04T05:30:15+05:30",
+            "2024-02-29T23:59:59Z",
+            "2000-02-29T00:00:00Z",
+            "2026-01-01T00:00:00+0200",
+            "2026-12-31T23:59:59-08",
+        ]
+        for raw in valid {
+            let fast = JSON.parseFastISO8601(raw)
+            let parsed = try json(#"{"t":"\#(raw)"}"#)["t"].isoDate
+            let stripped = raw.replacing(/\.\d+/, with: "")
+            let expected = try Date(stripped, strategy: .iso8601)
+            #expect(fast == expected, "fast parser mismatch for \(raw)")
+            #expect(parsed == expected, "isoDate mismatch for \(raw)")
+        }
+
+        let invalidFast = [
+            "2026-02-29T00:00:00Z", // non-leap year
+            "2026-02-30T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-11-16T24:00:00Z",
+            "2026-11-16T12:60:00Z",
+            "not-a-date",
+            "",
+        ]
+        for raw in invalidFast {
+            #expect(JSON.parseFastISO8601(raw) == nil, "fast parser should reject \(raw)")
+        }
+        #expect(try json(#"{"t":"not-a-date"}"#)["t"].isoDate == nil)
+        #expect(try json(#"{"t":""}"#)["t"].isoDate == nil)
+    }
 }
+

@@ -24,4 +24,14 @@ import Testing
         #expect(output.status != 0)
         #expect(Date.now.timeIntervalSince(start) < 8)
     }
+
+    @Test func completesPromptlyOnFastCommands() async throws {
+        let start = ContinuousClock.now
+        let output = try await Shell.run("/bin/echo", ["hi"])
+        let elapsed = ContinuousClock.now - start
+        #expect(output.status == 0)
+        #expect(output.stdout == "hi\n")
+        #expect(elapsed < .milliseconds(500))
+    }
 }
+
