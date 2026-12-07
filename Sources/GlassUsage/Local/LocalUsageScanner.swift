@@ -10,7 +10,7 @@ actor LocalUsageScanner {
     static let shared = LocalUsageScanner()
     static let reportDays = 30
 
-    private struct FileState: Codable {
+    private struct FileState: Codable, Sendable {
         /// Bytes consumed so far (through the last complete line); for SQLite, database plus WAL size.
         var size: Int
         /// Latest write to a SQLite database or its WAL, which can change without changing size.
@@ -22,7 +22,7 @@ actor LocalUsageScanner {
     }
 
     /// One log's parse state as stored in `local-usage-cache/<SHA-1 of the log path>.plist`.
-    private struct StoredFile: Codable {
+    private struct StoredFile: Codable, Sendable {
         /// 2: entries carry their project folder. 3: Antigravity and Muse Code entries do too.
         /// 4: the Antigravity desktop app's placeholder models are named; its source is `antigravity`.
         /// 5: Antigravity conversations ignore T3 Code's attachments workspace so they credit their real project.
@@ -34,8 +34,13 @@ actor LocalUsageScanner {
 
     /// Parse state by log path; loaded from disk on the first scan.
     private var files: [String: FileState]?
+    private var loadCacheTask: Task<[String: FileState], Never>?
+    /// Last observed file byte size for files whose tail lacked a trailing newline, preventing rewrite loops.
+    private var lastObservedSize: [String: Int] = [:]
     private var pricing: PricingTable?
     private var pricingRefreshTask: Task<Void, Never>?
+    private var lastPricingAttempt: Date?
+    private static let pricingRetryCooldown: TimeInterval = 15 * 60
 
     private struct BuildSignature: Equatable {
         let todayStart: Date
@@ -44,6 +49,9 @@ actor LocalUsageScanner {
         let accountsKey: [String]
     }
     private var lastBuild: (signature: BuildSignature, rootsCheckedAt: Date, reports: [ProviderID: LocalUsageReport])?
+    private var projectRootsCache: [String: String] = [:]
+    private var projectRootsCheckedAt: Date = .distantPast
+    private var projectRootsReadProtected: Bool?
     private static let rootsRefreshInterval: TimeInterval = 10 * 60
 
     private var cacheDirectory: URL { AppPaths.supportDirectory.appending(path: "local-usage-cache", directoryHint: .isDirectory) }
@@ -53,7 +61,7 @@ actor LocalUsageScanner {
     func scan(now: Date = .now, readProtectedFolders: Bool, accounts: [ProviderAccount] = [],
               onPricingRefresh: (@Sendable () -> Void)? = nil) async -> [ProviderID: LocalUsageReport] {
         // Never block cold start or panel open on GitHub raw download; use cached/built-in pricing immediately
-        // and refresh stale catalogs asynchronously in the background.
+        // and refresh stale catalogs asynchronously in the background with failure backoff.
         let needsPricingRefresh: Bool
         if let existing = pricing {
             needsPricingRefresh = existing.fetchedAt.map { now.timeIntervalSince($0) > 24 * 3600 } ?? true
@@ -62,9 +70,12 @@ actor LocalUsageScanner {
             pricing = loaded.table
             needsPricingRefresh = loaded.needsRefresh
         }
-        if needsPricingRefresh, pricingRefreshTask == nil {
+        let canRetryPricing = lastPricingAttempt.map { now.timeIntervalSince($0) >= Self.pricingRetryCooldown } ?? true
+        if needsPricingRefresh, pricingRefreshTask == nil, canRetryPricing {
+            lastPricingAttempt = now
+            let existingCatalog = pricing?.fetchedAt != nil ? pricing : nil
             pricingRefreshTask = Task.detached(priority: .utility) { [weak self] in
-                let fresh = await PricingTable.fetchAndCache()
+                let fresh = await PricingTable.fetchAndCache(existing: existingCatalog)
                 await self?.finishPricingRefresh(fresh, notify: onPricingRefresh)
             }
         }
@@ -73,7 +84,15 @@ actor LocalUsageScanner {
         if let cached = self.files {
             files = cached
         } else {
-            files = await loadCache()
+            if let existingLoad = loadCacheTask {
+                files = await existingLoad.value
+            } else {
+                let task = Task { await self.loadCache() }
+                loadCacheTask = task
+                files = await task.value
+                loadCacheTask = nil
+                self.files = files
+            }
         }
         let cutoff = now.addingTimeInterval(-Double(Self.reportDays + 1) * 86_400)
         var seen = Set<String>()
@@ -84,7 +103,11 @@ actor LocalUsageScanner {
                 seen.insert(file.path)
                 let previous = files[file.path]
                 // Same length means no new lines (in-place header rewrites such as session titles).
-                if let previous, previous.size == file.size, previous.modified == file.modified { continue }
+                if let previous,
+                   (previous.size == file.size || lastObservedSize[file.path] == file.size),
+                   previous.modified == file.modified {
+                    continue
+                }
                 // Grown files continue from the last parsed line; shrunk ones start over.
                 let resume = previous.flatMap { $0.size < file.size ? $0 : nil }
                 toParse.append((file, source, resume))
@@ -93,34 +116,47 @@ actor LocalUsageScanner {
 
         var changed: [String] = []
         changed.reserveCapacity(toParse.count)
+        func recordParseResult(path: String, fileSize: Int, previous: FileState?, parsed: FileState?) {
+            lastObservedSize[path] = fileSize
+            guard let parsed else { return }
+            let didChange = previous == nil
+                || previous!.size != parsed.size
+                || previous!.modified != parsed.modified
+                || previous!.entries.count != parsed.entries.count
+                || previous!.project != parsed.project
+            files[path] = parsed
+            if didChange { changed.append(path) }
+        }
+
         if toParse.count <= 2 {
             for item in toParse {
-                files[item.file.path] = Self.parse(item.file, source: item.source, resume: item.resume)
-                changed.append(item.file.path)
+                let parsed = Self.parse(item.file, source: item.source, resume: item.resume)
+                recordParseResult(path: item.file.path, fileSize: item.file.size, previous: files[item.file.path], parsed: parsed)
             }
         } else {
             let maxConcurrency = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
-            await withTaskGroup(of: (String, FileState).self) { group in
+            await withTaskGroup(of: (String, Int, FileState?).self) { group in
                 var iterator = toParse.makeIterator()
                 for _ in 0..<min(maxConcurrency, toParse.count) {
                     if let item = iterator.next() {
-                        group.addTask { (item.file.path, Self.parse(item.file, source: item.source, resume: item.resume)) }
+                        group.addTask { (item.file.path, item.file.size, Self.parse(item.file, source: item.source, resume: item.resume)) }
                     }
                 }
-                while let (path, state) = await group.next() {
-                    files[path] = state
-                    changed.append(path)
+                while let (path, fileSize, state) = await group.next() {
+                    recordParseResult(path: path, fileSize: fileSize, previous: files[path], parsed: state)
                     if let item = iterator.next() {
-                        group.addTask { (item.file.path, Self.parse(item.file, source: item.source, resume: item.resume)) }
+                        group.addTask { (item.file.path, item.file.size, Self.parse(item.file, source: item.source, resume: item.resume)) }
                     }
                 }
             }
         }
 
         let removed = files.keys.filter { !seen.contains($0) }
-        for path in removed { files[path] = nil }
+        for path in removed {
+            files[path] = nil
+            lastObservedSize[path] = nil
+        }
         self.files = files
-        saveCache(changed: changed, removed: removed, in: files)
 
         let activePricing = self.pricing ?? .builtIn
         let signature = BuildSignature(
@@ -136,22 +172,51 @@ actor LocalUsageScanner {
             return lastBuild.reports
         }
 
-        var keys = Set<String>()
+        // Reuse resolved git roots across scans until the TTL expires or protected-folder setting changes.
+        if projectRootsReadProtected != readProtectedFolders
+            || now.timeIntervalSince(projectRootsCheckedAt) >= Self.rootsRefreshInterval {
+            projectRootsCache.removeAll(keepingCapacity: true)
+            projectRootsCheckedAt = now
+            projectRootsReadProtected = readProtectedFolders
+        }
+
+        // Deduplicate by key; when Claude Code streams multiple content blocks for one response,
+        // keep the entry with the highest total tokens (typically the final block with final output_tokens).
+        var entryIndexByKey: [String: Int] = [:]
         var entries: [UsageEntry] = []
-        // Looked up when logs change, settings change, or periodically: repositories and worktrees come and go.
-        var roots: [String: String] = [:]
         for state in files.values {
-            for var entry in state.entries where entry.at >= cutoff && keys.insert(entry.key).inserted {
+            for var entry in state.entries where entry.at >= cutoff {
+                if let existingIdx = entryIndexByKey[entry.key] {
+                    if entry.tokens.total > entries[existingIdx].tokens.total {
+                        if let project = entry.project {
+                            let root = projectRootsCache[project] ?? ProjectRoots.root(of: project, readProtected: readProtectedFolders)
+                            projectRootsCache[project] = root
+                            entry.project = root
+                        }
+                        entries[existingIdx] = entry
+                    }
+                    continue
+                }
                 if let project = entry.project {
-                    let root = roots[project] ?? ProjectRoots.root(of: project, readProtected: readProtectedFolders)
-                    roots[project] = root
+                    let root = projectRootsCache[project] ?? ProjectRoots.root(of: project, readProtected: readProtectedFolders)
+                    projectRootsCache[project] = root
                     entry.project = root
                 }
+                entryIndexByKey[entry.key] = entries.count
                 entries.append(entry)
             }
         }
         let reports = LocalUsageReport.buildAll(entries: entries, pricing: activePricing, days: Self.reportDays, now: now)
         lastBuild = (signature, now, reports)
+
+        // Persist changed cache files off the critical path so cold starts deliver Spend data immediately.
+        if !changed.isEmpty || !removed.isEmpty {
+            let changedStates = changed.compactMap { path in files[path].map { (path, $0) } }
+            let directory = cacheDirectory
+            Task.detached(priority: .utility) {
+                Self.writeCache(changed: changedStates, removed: removed, in: directory)
+            }
+        }
         return reports
     }
 
@@ -195,8 +260,9 @@ actor LocalUsageScanner {
                 codexRoots.append(dir.appending(path: "sessions", directoryHint: .isDirectory))
                 codexRoots.append(dir.appending(path: "archived_sessions", directoryHint: .isDirectory))
             case .antigravity:
-                antigravityRoots.append(dir.appending(path: "antigravity-cli/conversations", directoryHint: .isDirectory))
-                antigravityRoots.append(dir.appending(path: "antigravity-acp/conversations", directoryHint: .isDirectory))
+                for subdir in ["antigravity-cli", "antigravity-acp", "antigravity", "antigravity-ide"] {
+                    antigravityRoots.append(dir.appending(path: "\(subdir)/conversations", directoryHint: .isDirectory))
+                }
             case .muse:
                 museRoots.append(dir.appending(path: "sessions", directoryHint: .isDirectory))
             }
@@ -247,13 +313,17 @@ actor LocalUsageScanner {
 
     // MARK: Parsing
 
-    private static func parse(_ file: LogFile, source: LocalSource, resume: FileState?) -> FileState {
+    private static func parse(_ file: LogFile, source: LocalSource, resume: FileState?) -> FileState? {
         if source == .antigravity {
             // A database, not an append-only log: reread it whole whenever it changes.
-            return FileState(size: file.size, modified: file.modified, entries: AntigravityLogs.entries(in: file.url))
+            // Preserve previous state on transient SQLite errors rather than caching an empty list.
+            guard let entries = AntigravityLogs.entriesResult(in: file.url) else { return nil }
+            return FileState(size: file.size, modified: file.modified, entries: entries)
         }
         var state = resume ?? FileState(size: 0, codex: nil, entries: [])
-        guard let data = try? Data(contentsOf: file.url, options: .alwaysMapped) else { return state }
+        // Read incrementally via FileHandle instead of `.alwaysMapped` (`mmap` can SIGBUS if a writer truncates the log).
+        guard let chunk = readNewBytes(from: file.url, offset: state.size) else { return nil }
+        guard !chunk.isEmpty else { return state }
         var codex = state.codex ?? LogParsers.CodexState()
         var project = state.project
         let stem = file.url.deletingPathExtension().lastPathComponent
@@ -262,7 +332,7 @@ actor LocalUsageScanner {
         let needles = LogParsers.needles(for: source)
 
         // Recording only what was consumed means a half-written last line is read next time.
-        state.size = forEachLine(in: data, from: state.size, containingAny: needles) { line in
+        let consumed = forEachLine(in: chunk, from: 0, containingAny: needles) { line in
             guard let json = try? JSON(data: line) else { return }
             let entry: UsageEntry? = switch source {
             case .claudeCode: LogParsers.claudeCode(json)
@@ -273,6 +343,7 @@ actor LocalUsageScanner {
             }
             if let entry { state.entries.append(entry) }
         }
+        state.size += consumed
         if source == .codexCLI { state.codex = codex }
         state.project = project
         // Muse Code can log its folder after the first completions; fill those in once, when it appears.
@@ -282,6 +353,17 @@ actor LocalUsageScanner {
             }
         }
         return state
+    }
+
+    private static func readNewBytes(from url: URL, offset: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        do {
+            if offset > 0 { try handle.seek(toOffset: UInt64(offset)) }
+            return try handle.readToEnd() ?? Data()
+        } catch {
+            return nil
+        }
     }
 
     /// Calls `body` for each complete line after `offset` that contains one of `needles`.
@@ -315,9 +397,9 @@ actor LocalUsageScanner {
 
     // MARK: Cache persistence
 
-    private func cacheFileURL(for path: String) -> URL {
+    private static func cacheFileURL(for path: String, in directory: URL) -> URL {
         let digest = Insecure.SHA1.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
-        return cacheDirectory.appending(path: "\(digest).plist")
+        return directory.appending(path: "\(digest).plist")
     }
 
     private func loadCache() async -> [String: FileState] {
@@ -365,16 +447,17 @@ actor LocalUsageScanner {
         return files
     }
 
-    private func saveCache(changed: [String], removed: [String], in files: [String: FileState]) {
+    private static func writeCache(changed: [(String, FileState)], removed: [String], in directory: URL) {
         guard !changed.isEmpty || !removed.isEmpty else { return }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
+        let fm = FileManager.default
         do {
-            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-            for path in removed { try? FileManager.default.removeItem(at: cacheFileURL(for: path)) }
-            for path in changed {
-                guard let state = files[path] else { continue }
-                try encoder.encode(StoredFile(path: path, state: state)).write(to: cacheFileURL(for: path), options: .atomic)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            for path in removed { try? fm.removeItem(at: cacheFileURL(for: path, in: directory)) }
+            for (path, state) in changed {
+                try encoder.encode(StoredFile(path: path, state: state))
+                    .write(to: cacheFileURL(for: path, in: directory), options: .atomic)
             }
         } catch {
             NSLog("GlassUsage: failed to save local usage cache: \(error)")

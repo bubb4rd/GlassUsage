@@ -7,19 +7,23 @@ nonisolated enum ProjectRoots {
     /// would read a folder macOS guards and `readProtected` is off. Never the home folder or one above it, so a
     /// home folder kept under git (dotfiles) doesn't swallow every project.
     static func root(of path: String, readProtected: Bool, home: String = URL.homeDirectory.path) -> String {
-        guard readProtected || !ProjectIcons.isProtected(path, home: home) else { return path }
-        func isHomeOrAbove(_ folder: String) -> Bool { folder == "/" || folder == home || home.hasPrefix(folder + "/") }
-        var folder = path
+        let normalized = URL(filePath: path).standardizedFileURL.path
+        let normalizedHome = URL(filePath: home).standardizedFileURL.path
+        guard readProtected || !ProjectIcons.isProtected(normalized, home: normalizedHome) else { return normalized }
+        func isHomeOrAbove(_ folder: String) -> Bool {
+            folder == "/" || folder == normalizedHome || normalizedHome.hasPrefix(folder + "/")
+        }
+        var folder = normalized
         while !folder.isEmpty, !isHomeOrAbove(folder) {
             if let root = repository(at: folder) { return isHomeOrAbove(root) ? folder : root }
             folder = (folder as NSString).deletingLastPathComponent
         }
-        return path
+        return normalized
     }
 
     /// The main repository's top folder when `folder` holds a `.git`, else nil. A repository's own `.git` is a
     /// folder; a worktree's or submodule's is a file pointing into the main repository's, at
-    /// `<main>/.git/worktrees/<name>` or `<main>/.git/modules/<name>`.
+    /// `<main>/.git/worktrees/<name>`, `<main>.git/worktrees/<name>`, or `<main>/.git/modules/<name>`.
     private static func repository(at folder: String) -> String? {
         let git = folder + "/.git"
         var isDirectory: ObjCBool = false
@@ -31,7 +35,15 @@ nonisolated enum ProjectRoots {
         let gitdir = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
         let target = URL(filePath: gitdir, directoryHint: .isDirectory,
                          relativeTo: URL(filePath: folder, directoryHint: .isDirectory)).standardizedFileURL.path(percentEncoded: false)
-        guard let range = target.range(of: "/.git/") else { return folder }
-        return String(target[..<range.lowerBound])
+        if let range = target.range(of: "/.git/") {
+            return String(target[..<range.lowerBound])
+        }
+        if let range = target.range(of: "/worktrees/") {
+            let candidate = String(target[..<range.lowerBound])
+            if candidate.hasSuffix(".git") {
+                return String(candidate.dropLast(4))
+            }
+        }
+        return folder
     }
 }

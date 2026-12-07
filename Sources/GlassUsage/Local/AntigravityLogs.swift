@@ -13,8 +13,11 @@ import SQLite3
 nonisolated enum AntigravityLogs {
     /// T3 Code's home directory (`$T3CODE_HOME`, defaulting to `~/.t3`).
     static var t3HomeDirectory: URL {
-        ProcessInfo.processInfo.environment["T3CODE_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? URL.homeDirectory.appending(path: ".t3")
+        if let raw = ProcessInfo.processInfo.environment["T3CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+        }
+        return URL.homeDirectory.appending(path: ".t3")
     }
 
     /// T3 Code runs Antigravity with `GEMINI_HOME` at `<T3 home>/userdata/providers/antigravity/<sha256(instance id)>`,
@@ -65,49 +68,56 @@ nonisolated enum AntigravityLogs {
     }
 
     static func entries(in url: URL) -> [UsageEntry] {
+        entriesResult(in: url) ?? []
+    }
+
+    /// Returns `nil` when SQLite cannot open or finish reading the database (e.g. transient `SQLITE_BUSY`),
+    /// so callers can preserve cached entries instead of poisoning the cache with `[]`.
+    static func entriesResult(in url: URL) -> [UsageEntry]? {
         var db: OpaquePointer?
         // With a write-ahead log, open read-only so its recent calls are read too. Without one (the writer
         // closed cleanly), read-only would need to create `-shm`, so open immutable: nothing is pending.
         let hasLog = FileManager.default.fileExists(atPath: url.path + "-wal")
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         components.queryItems = [URLQueryItem(name: hasLog ? "mode" : "immutable", value: hasLog ? "ro" : "1")]
-        guard sqlite3_open_v2(components.string, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+        guard let uri = components.string,
+              sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
             sqlite3_close(db)
-            return []
+            return nil
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 1000)
 
         var tables = Set<String>()
-        query(db, "SELECT name FROM sqlite_master WHERE type = 'table'") { row in
+        guard query(db, "SELECT name FROM sqlite_master WHERE type = 'table'", row: { row in
             if let name = sqlite3_column_text(row, 0) { tables.insert(String(cString: name)) }
-        }
+        }) else { return nil }
         var nameCache: [ModelNameKey: String?] = [:]
         var generations: [(idx: Int64, metadata: Metadata)] = []
         if tables.contains("gen_metadata") {
-            query(db, "SELECT idx, data FROM gen_metadata ORDER BY idx") { row in
+            guard query(db, "SELECT idx, data FROM gen_metadata ORDER BY idx", row: { row in
                 if let metadata = generation(blob(row, 1), nameCache: &nameCache) {
                     generations.append((sqlite3_column_int64(row, 0), metadata))
                 }
-            }
+            }) else { return nil }
         }
         var steps: [(idx: Int64, metadata: Metadata)] = []
         if tables.contains("steps") {
-            query(db, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx") { row in
+            guard query(db, "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx", row: { row in
                 if let metadata = step(blob(row, 1), nameCache: &nameCache) {
                     steps.append((sqlite3_column_int64(row, 0), metadata))
                 }
-            }
+            }) else { return nil }
         }
         var conversationTime: Date?
         var project: String?
         if tables.contains("trajectory_metadata_blob") {
             let attachmentsPath = t3AttachmentsPath
-            query(db, "SELECT data FROM trajectory_metadata_blob") { row in
+            guard query(db, "SELECT data FROM trajectory_metadata_blob", row: { row in
                 let metadata = ProtoMessage(blob(row, 0))
                 if conversationTime == nil { conversationTime = metadata.message(2).flatMap(timestamp) }
                 if project == nil { project = workspace(metadata, attachmentsPath: attachmentsPath) }
-            }
+            }) else { return nil }
         }
         conversationTime = conversationTime
             ?? (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
@@ -310,21 +320,22 @@ nonisolated enum AntigravityLogs {
 
             ProtoMessage(slice).forEach { field, value in
                 switch (field, value) {
-                case (1, .varint(let v)): usageModel = Int(truncatingIfNeeded: v)
-                case (2, .varint(let v)): input = Int(truncatingIfNeeded: v)
-                case (3, .varint(let v)): output3 = Int(truncatingIfNeeded: v)
-                case (4, .varint(let v)): cacheWrite = Int(truncatingIfNeeded: v)
-                case (5, .varint(let v)): cacheRead = Int(truncatingIfNeeded: v)
+                case (1, .varint(let v)): usageModel = Int(clamping: v)
+                case (2, .varint(let v)): input = Int(clamping: v)
+                case (3, .varint(let v)): output3 = Int(clamping: v)
+                case (4, .varint(let v)): cacheWrite = Int(clamping: v)
+                case (5, .varint(let v)): cacheRead = Int(clamping: v)
                 case (7, .bytes(let b)): id7 = b
-                case (9, .varint(let v)): output9 = Int(truncatingIfNeeded: v)
-                case (10, .varint(let v)): output10 = Int(truncatingIfNeeded: v)
+                case (9, .varint(let v)): output9 = Int(clamping: v)
+                case (10, .varint(let v)): output10 = Int(clamping: v)
                 case (11, .bytes(let b)): id11 = b
                 case (12, .bytes(let b)): id12 = b
                 default: break
                 }
             }
             // Output includes thinking; take the parts' sum when a runtime reports only those.
-            let tokens = TokenCounts(input: input, output: max(output3, output9 + output10),
+            let (partsSum, overflow) = output9.addingReportingOverflow(output10)
+            let tokens = TokenCounts(input: input, output: max(output3, overflow ? Int.max : partsSum),
                                      cacheRead: cacheRead, cacheWrite: cacheWrite)
             guard tokens.total > 0 else { return }
             let idSlice = [id11, id12, id7].compactMap { $0 }.first { !$0.isEmpty }
@@ -359,7 +370,7 @@ nonisolated enum AntigravityLogs {
             }
             return model
         }
-        return candidates.first { $0.contains(/^(?:gemini-\d|claude-(?:fable|sonnet|opus|haiku)-\d|gpt-)/) }
+        return candidates.first { $0.contains(/^(?:gemini-\d|claude-(?:fable|sonnet|opus|haiku)-\d|gpt-|o[134](?:-|$))/) }
             ?? placeholder.flatMap { placeholderModels[$0] }
             ?? candidates.first { !$0.hasPrefix("model_") && !$0.hasPrefix("model-") }
     }
@@ -389,11 +400,19 @@ nonisolated enum AntigravityLogs {
 
     // MARK: SQLite
 
-    private static func query(_ db: OpaquePointer?, _ sql: String, row: (OpaquePointer) -> Void) {
+    @discardableResult
+    private static func query(_ db: OpaquePointer?, _ sql: String, row: (OpaquePointer) -> Void) -> Bool {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return false }
         defer { sqlite3_finalize(statement) }
-        while sqlite3_step(statement) == SQLITE_ROW { row(statement) }
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_ROW {
+                row(statement)
+            } else {
+                return status == SQLITE_DONE
+            }
+        }
     }
 
     private static func blob(_ row: OpaquePointer, _ column: Int32) -> ArraySlice<UInt8> {

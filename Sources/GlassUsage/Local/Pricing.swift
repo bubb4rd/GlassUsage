@@ -10,14 +10,15 @@ nonisolated struct ModelPrice: Codable, Hashable, Sendable {
 
     /// API-equivalent cost of one response's tokens at these prices.
     func cost(tokens: TokenCounts, cacheWrite1h: Int) -> Double {
-        let write5m = tokens.cacheWrite - cacheWrite1h
+        let clamped1h = min(max(cacheWrite1h, 0), max(tokens.cacheWrite, 0))
+        let write5m = max(tokens.cacheWrite - clamped1h, 0)
         let writeRate = cacheWrite ?? input * 1.25
         let write1hRate = self.cacheWrite1h ?? writeRate * 1.6
         return Double(tokens.input) * input
             + Double(tokens.output) * output
             + Double(tokens.cacheRead) * (cacheRead ?? input * 0.1)
             + Double(write5m) * writeRate
-            + Double(cacheWrite1h) * write1hRate
+            + Double(clamped1h) * write1hRate
     }
 }
 
@@ -26,6 +27,10 @@ nonisolated struct ModelPrice: Codable, Hashable, Sendable {
 nonisolated struct PricingTable: Codable, Sendable {
     let prices: [String: ModelPrice]
     let fetchedAt: Date?
+    var etag: String? = nil
+
+    /// Smaller/cheaper tier suffixes that must not fall back to a full-size parent model's price.
+    private static let distinctTiers = ["mini", "nano", "flash", "lite", "contributor"]
 
     func price(for model: String) -> ModelPrice? {
         var id = model.lowercased()
@@ -34,11 +39,30 @@ nonisolated struct PricingTable: Codable, Sendable {
         if let price = prices[id] { return price }
         let undated = id.replacing(/-\d{8}$/, with: "")
         if let price = prices[undated] { return price }
-        // Longest catalog id that prefixes the model ("gpt-5.1-codex-max-high" → "gpt-5.1-codex-max").
-        let match = prices.keys.filter { undated.hasPrefix($0) }.max { $0.count < $1.count }
+        // Exact built-in hit beats a coarser prefix match from an older cached catalog.
+        if fetchedAt != nil {
+            if let exact = Self.builtIn.prices[id] ?? Self.builtIn.prices[undated] { return exact }
+        }
+        // Longest catalog id that prefixes `undated` on a delimiter boundary ("gpt-5.1-codex-max-high" → "gpt-5.1-codex-max")
+        // without mispricing smaller tiers ("gpt-5-mini" must not inherit "gpt-5").
+        let match = prices.keys
+            .filter { Self.isSafePrefix($0, of: undated) }
+            .max { $0.count < $1.count }
         if let match { return prices[match] }
         // A cached catalog from before a family was added still prices it from the built-in table.
         return fetchedAt == nil ? nil : Self.builtIn.price(for: model)
+    }
+
+    private static func isSafePrefix(_ prefix: String, of model: String) -> Bool {
+        guard model.hasPrefix(prefix), model.count > prefix.count else { return false }
+        let next = model[model.index(model.startIndex, offsetBy: prefix.count)]
+        guard next == "-" || next == "." || next == "_" else { return false }
+        let remainder = model[model.index(model.startIndex, offsetBy: prefix.count + 1)...]
+        let remainderTokens = remainder.split { $0 == "-" || $0 == "_" }
+        for tier in distinctTiers where remainderTokens.contains(Substring(tier)) {
+            if !prefix.contains(tier) { return false }
+        }
+        return true
     }
 
     // MARK: Loading
@@ -58,8 +82,9 @@ nonisolated struct PricingTable: Codable, Sendable {
     }
 
     /// Fetches the latest LiteLLM catalog and writes it to disk, returning nil if unreachable.
-    static func fetchAndCache() async -> PricingTable? {
-        guard let fresh = try? await fetchCatalog() else { return nil }
+    /// Sends `If-None-Match` when an existing `etag` is known so an unchanged catalog returns 304 without downloading MBs.
+    static func fetchAndCache(existing: PricingTable? = nil) async -> PricingTable? {
+        guard let fresh = try? await fetchCatalog(existing: existing) else { return nil }
         try? FileManager.default.createDirectory(at: AppPaths.supportDirectory, withIntermediateDirectories: true)
         try? JSONEncoder().encode(fresh).write(to: cacheURL, options: .atomic)
         return fresh
@@ -68,13 +93,23 @@ nonisolated struct PricingTable: Codable, Sendable {
     static func load() async -> PricingTable {
         let (table, needsRefresh) = loadCached()
         if !needsRefresh { return table }
-        return await fetchAndCache() ?? table
+        return await fetchAndCache(existing: table.fetchedAt != nil ? table : nil) ?? table
     }
 
-    private static func fetchCatalog() async throws -> PricingTable {
-        let (data, response) = try await HTTP.session.data(from: catalogURL)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        return try parseCatalog(data)
+    private static func fetchCatalog(existing: PricingTable?) async throws -> PricingTable {
+        var request = URLRequest(url: catalogURL)
+        if let etag = existing?.etag {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let (data, response) = try await HTTP.session.data(for: request)
+        let http = response as? HTTPURLResponse
+        if http?.statusCode == 304, let existing {
+            return PricingTable(prices: existing.prices, fetchedAt: .now, etag: http?.value(forHTTPHeaderField: "ETag") ?? existing.etag)
+        }
+        guard http?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        var table = try parseCatalog(data)
+        table.etag = http?.value(forHTTPHeaderField: "ETag")
+        return table
     }
 
     /// Providers whose newer models LiteLLM lists only under their prefix: Muse as "meta/muse-…",
@@ -98,10 +133,14 @@ nonisolated struct PricingTable: Codable, Sendable {
                   let entry = value as? [String: Any],
                   let input = entry["input_cost_per_token"] as? Double,
                   let output = entry["output_cost_per_token"] as? Double else { continue }
+            let isClaude = id.hasPrefix("claude-")
+            // Non-Anthropic providers (Google, Meta, OpenAI) bill cache writes as standard input when no surcharge is listed.
+            let rawCacheWrite = entry["cache_creation_input_token_cost"] as? Double
+            let rawCacheWrite1h = entry["cache_creation_input_token_cost_above_1hr"] as? Double
             let price = ModelPrice(input: input, output: output,
                                    cacheRead: entry["cache_read_input_token_cost"] as? Double,
-                                   cacheWrite: entry["cache_creation_input_token_cost"] as? Double,
-                                   cacheWrite1h: entry["cache_creation_input_token_cost_above_1hr"] as? Double)
+                                   cacheWrite: rawCacheWrite ?? (isClaude ? nil : input),
+                                   cacheWrite1h: rawCacheWrite1h ?? (isClaude ? nil : input))
             if family == nil { prices[id] = price } else { prefixed[id] = price }
         }
         prices.merge(prefixed) { bare, _ in bare }

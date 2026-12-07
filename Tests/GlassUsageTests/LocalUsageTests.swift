@@ -274,5 +274,41 @@ import Testing
         #expect(summaryA.days.last?.isToday == true)
         #expect(summaryA.models.first?.displayName == "Opus 5.5")
     }
+
+    @Test func pricingGuardsAndModelDisplayFormatting() throws {
+        // Negative write5m clamped when cacheWrite1h exceeds total cacheWrite.
+        let tokens = TokenCounts(input: 0, output: 0, cacheRead: 0, cacheWrite: 100)
+        let sonnet = try #require(PricingTable.builtIn.price(for: "claude-sonnet-4-5"))
+        #expect(sonnet.cost(tokens: tokens, cacheWrite1h: 500) == sonnet.cost(tokens: tokens, cacheWrite1h: 100))
+
+        // Prefix fallback never overprices cheaper tier suffixes (-mini / -nano / -flash / -lite).
+        let remoteOnly = PricingTable(
+            prices: ["gpt-5.4": ModelPrice(input: 10e-6, output: 30e-6, cacheRead: 1e-6, cacheWrite: 10e-6, cacheWrite1h: nil)],
+            fetchedAt: nil)
+        #expect(remoteOnly.price(for: "gpt-5.4-nano") == nil)
+        #expect(remoteOnly.price(for: "gpt-5.4-2026-08-01")?.input == 10e-6)
+
+        // Display names strip [1m], normalize legacy Claude 3.5, and keep qualifiers.
+        #expect(ModelNames.display("claude-opus-4-6[1m]") == "Opus 4.6")
+        #expect(ModelNames.display("claude-3-5-sonnet-20241022") == "Sonnet 3.5")
+        #expect(ModelNames.display("claude-opus-4-6-thinking") == "Opus 4.6 Thinking")
+
+        // SpendSummary.hasUnpriced is scoped to in-range days only.
+        let now = Date.now
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
+        let entries = [
+            UsageEntry(key: "u1", at: yesterday, provider: .claude, source: .claudeCode,
+                       model: "completely-unknown-model", tokens: TokenCounts(input: 1000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: nil),
+            UsageEntry(key: "p1", at: now, provider: .claude, source: .claudeCode,
+                       model: "claude-sonnet-4-5", tokens: TokenCounts(input: 1000, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil, project: nil),
+        ]
+        let report = LocalUsageReport.build(provider: .claude, entries: entries, pricing: .builtIn, days: 7, now: now)
+        let todaySummary = SpendSummary(reports: [report], range: .today, unit: .value)
+        let weekSummary = SpendSummary(reports: [report], range: .week, unit: .value)
+        #expect(!todaySummary.hasUnpriced, "unpriced model from yesterday shouldn't flag Today")
+        #expect(weekSummary.hasUnpriced)
+    }
 }
 

@@ -8,15 +8,20 @@ struct ProjectIcon: View {
     var size: CGFloat = 14
 
     @Environment(\.appSettings) private var settings
-    private var store: ProjectIconStore { .shared }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var readProtected: Bool { settings?.readProtectedFolders == true }
-    private var mayRead: Bool { readProtected || !ProjectIcons.isProtected(project.path) }
+    private var slot: ProjectIconStore.Slot? {
+        project.path.isEmpty ? nil : ProjectIconStore.shared.slot(for: project.path)
+    }
 
     var body: some View {
         content
             .frame(width: size, height: size)
             .accessibilityHidden(true)
-            .task(id: "\(project.path)|\(readProtected)") { if mayRead { store.load(project.path, readProtected: readProtected) } }
+            .task(id: "\(project.path)|\(readProtected)") {
+                guard !project.path.isEmpty, project.path != URL.homeDirectory.path else { return }
+                ProjectIconStore.shared.load(project.path, readProtected: readProtected, reduceMotion: reduceMotion)
+            }
     }
 
     @ViewBuilder private var content: some View {
@@ -24,7 +29,7 @@ struct ProjectIcon: View {
             symbol("ellipsis")
         } else if project.path == URL.homeDirectory.path {
             symbol("house.fill")
-        } else if mayRead, let image = store.images[project.path] {
+        } else if let image = slot?.image {
             Image(decorative: image, scale: 1)
                 .resizable()
                 .interpolation(.high)
@@ -65,23 +70,40 @@ extension EnvironmentValues {
 }
 
 /// Logos found so far, kept for the app's lifetime; each folder is searched once, off the main actor.
-@Observable final class ProjectIconStore {
+/// Per-path observable slots ensure one finished icon only invalidates its own `ProjectIcon` view.
+final class ProjectIconStore {
     static let shared = ProjectIconStore()
 
-    private(set) var images: [String: CGImage] = [:]
-    /// Highest `readProtected` level already searched per project path, so enabling protected folders re-checks.
-    @ObservationIgnored private var requested: [String: Bool] = [:]
+    @Observable final class Slot {
+        var image: CGImage?
+    }
 
-    func load(_ path: String, readProtected: Bool) {
+    private var slots: [String: Slot] = [:]
+    /// Highest `readProtected` level already searched per project path, so enabling protected folders re-checks.
+    private var requested: [String: Bool] = [:]
+
+    func slot(for path: String) -> Slot {
+        if let existing = slots[path] { return existing }
+        let created = Slot()
+        slots[path] = created
+        return created
+    }
+
+    func load(_ path: String, readProtected: Bool, reduceMotion: Bool = false) {
         guard !path.isEmpty else { return }
         if let previous = requested[path], previous || !readProtected { return }
         requested[path] = readProtected
+        let targetSlot = slot(for: path)
         Task {
             let image = await Task.detached(priority: .utility) {
                 ProjectIcons.image(forProject: path, readProtected: readProtected)
             }.value
             guard let image else { return }
-            withAnimation(.easeOut(duration: 0.2)) { images[path] = image }
+            if reduceMotion {
+                targetSlot.image = image
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) { targetSlot.image = image }
+            }
         }
     }
 }

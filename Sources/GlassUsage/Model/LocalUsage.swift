@@ -89,6 +89,11 @@ nonisolated struct LocalUsageReport: Equatable, Sendable {
     /// hoisted temporary-folder prefixes, and precomputed local day boundaries.
     static func buildAll(providers: [ProviderID] = ProviderID.allCases, entries: [UsageEntry], pricing: PricingTable,
                          days dayCount: Int, now: Date, calendar: Calendar = .current) -> [ProviderID: LocalUsageReport] {
+        guard dayCount > 0 else {
+            return Dictionary(uniqueKeysWithValues: providers.map {
+                ($0, LocalUsageReport(provider: $0, days: [], sources: [], hasUnpriced: false))
+            })
+        }
         let today = calendar.startOfDay(for: now)
         let firstDay = calendar.date(byAdding: .day, value: -(dayCount - 1), to: today)!
         let dayDates = (0..<dayCount).map { calendar.date(byAdding: .day, value: $0, to: firstDay)! }
@@ -114,7 +119,7 @@ nonisolated struct LocalUsageReport: Equatable, Sendable {
 
         for entry in entries {
             let t = entry.at.timeIntervalSinceReferenceDate
-            guard t >= firstTime, builders[entry.provider] != nil else { continue }
+            guard t >= firstTime, t < endTime, builders[entry.provider] != nil else { continue }
 
             let price: ModelPrice?
             if let known = prices[entry.model] {
@@ -128,7 +133,6 @@ nonisolated struct LocalUsageReport: Equatable, Sendable {
             builders[entry.provider]!.sources.insert(entry.source)
             if cost == nil { builders[entry.provider]!.hasUnpriced = true }
 
-            guard t < endTime else { continue }
             // Binary search for the local day index containing `t` (handles DST transitions accurately).
             var lo = 0
             var hi = dayCount - 1
@@ -258,10 +262,10 @@ nonisolated struct DaySpend: Identifiable, Equatable, Sendable {
     let weekdayNarrow: String
     var id: Date { day }
 
-    init(day: Date, inRange: Bool, calendar: Calendar = .current) {
+    init(day: Date, inRange: Bool, today: Date = .now, calendar: Calendar = .current) {
         self.day = day
         self.inRange = inRange
-        let isToday = calendar.isDateInToday(day)
+        let isToday = calendar.isDate(day, inSameDayAs: today)
         self.isToday = isToday
         self.dayLabel = isToday ? "Today" : day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
         self.shortDate = day.formatted(.dateTime.month(.abbreviated).day())
@@ -302,6 +306,7 @@ nonisolated struct SpendSummary: Equatable, Sendable {
     init(reports: [LocalUsageReport], range: SpendRange, unit: SpendUnit) {
         self.unit = unit
         let calendar = Calendar.current
+        let today = Date.now
         let chartCount = max(range.dayCount, 7)
         var byDay: [Date: DaySpend] = [:]
         var models: [String: ModelSpend] = [:]
@@ -310,11 +315,10 @@ nonisolated struct SpendSummary: Equatable, Sendable {
         var providers = Set<ProviderID>()
 
         for report in reports {
-            hasUnpriced = hasUnpriced || report.hasUnpriced
             let chartDays = report.days.suffix(chartCount)
             for (index, day) in chartDays.enumerated() {
                 let inRange = index >= chartDays.count - range.dayCount
-                var spend = byDay[day.day] ?? DaySpend(day: day.day, inRange: inRange, calendar: calendar)
+                var spend = byDay[day.day] ?? DaySpend(day: day.day, inRange: inRange, today: today, calendar: calendar)
                 if day.tokens > 0 {
                     spend.tokensByProvider[report.provider, default: 0] += day.tokens
                     spend.costByProvider[report.provider, default: 0] += day.cost
@@ -327,6 +331,7 @@ nonisolated struct SpendSummary: Equatable, Sendable {
                 cost += day.cost
                 for usage in day.byModel.values {
                     tokens += usage.tokens
+                    if usage.unpricedTokens > 0 { hasUnpriced = true }
                     let key = "\(report.provider.rawValue):\(usage.model)"
                     var model = models[key] ?? ModelSpend(model: usage.model, provider: report.provider)
                     model.tokens += usage.tokens
@@ -413,18 +418,38 @@ nonisolated enum ProjectNames {
 }
 
 nonisolated enum ModelNames {
-    /// "claude-opus-5-5-20260101" → "Opus 5.5", "gpt-5.1-codex-max" → "GPT-5.1 Codex Max",
-    /// "muse-spark-1.3-contributor" → "Muse Spark 1.3 Contributor", "gemini-4-hydrogen" → "Gemini 4 Hydrogen".
+    /// "claude-opus-5-5-20260101" → "Opus 5.5", "claude-3-5-sonnet" → "Sonnet 3.5",
+    /// "gpt-5.1-codex-max" → "GPT-5.1 Codex Max", "muse-spark-1.3-contributor" → "Muse Spark 1.3 Contributor".
     static func display(_ model: String) -> String {
         var id = model.lowercased()
         if let slash = id.lastIndex(of: "/") { id = String(id[id.index(after: slash)...]) }
+        // Strip trailing context annotations such as `[1m]` and 8-digit release dates.
+        id = id.replacing(/\[[^\]]*\]$/, with: "")
         id = id.replacing(/-\d{8}$/, with: "")
 
         if id.hasPrefix("claude-") {
             let parts = id.dropFirst("claude-".count).split(separator: "-")
-            guard let family = parts.first else { return model }
-            let version = parts.dropFirst().filter { $0.allSatisfy(\.isNumber) }.joined(separator: ".")
-            return version.isEmpty ? family.capitalized : "\(family.capitalized) \(version)"
+            guard let first = parts.first else { return model }
+            let claudeFamilies: Set<Substring> = ["opus", "sonnet", "haiku"]
+            let family: Substring
+            let rest: [Substring]
+            if claudeFamilies.contains(first) {
+                family = first
+                rest = Array(parts.dropFirst())
+            } else if let familyIndex = parts.firstIndex(where: { claudeFamilies.contains($0) }) {
+                // Legacy naming: `claude-3-5-sonnet` → "Sonnet 3.5"
+                family = parts[familyIndex]
+                rest = parts.enumerated().compactMap { $0.offset == familyIndex ? nil : $0.element }
+            } else {
+                family = first
+                rest = Array(parts.dropFirst())
+            }
+            let version = rest.filter { $0.allSatisfy(\.isNumber) }.joined(separator: ".")
+            let qualifiers = rest.filter { !$0.allSatisfy(\.isNumber) && $0 != "latest" }.map { $0.capitalized }
+            var out = [family.capitalized]
+            if !version.isEmpty { out.append(version) }
+            out.append(contentsOf: qualifiers)
+            return out.joined(separator: " ")
         }
         if id.hasPrefix("gpt-") {
             let parts = id.dropFirst("gpt-".count).split(separator: "-")

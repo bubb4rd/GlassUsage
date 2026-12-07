@@ -7,7 +7,7 @@ nonisolated enum LogParsers {
     static func needles(for source: LocalSource) -> [[UInt8]] {
         switch source {
         case .claudeCode: [Array(#""usage""#.utf8)]
-        case .omp: [Array(#""usage""#.utf8), Array(#""type":"session""#.utf8)]
+        case .omp: [Array(#""usage""#.utf8), Array(#""session""#.utf8)]
         case .codexCLI: [Array("token_count".utf8), Array("turn_context".utf8), Array("session_meta".utf8)]
         case .museCode: [Array("model_completed".utf8), Array("runtime.session.metadata".utf8)]
         case .antigravity: []  // SQLite, read by AntigravityLogs
@@ -32,9 +32,10 @@ nonisolated enum LogParsers {
         } else {
             "cc:\(at.timeIntervalSince1970):\(tokens.total)"
         }
+        let recorded = json["costUSD"].double.flatMap { $0 > 0 ? $0 : nil }
         return UsageEntry(key: key, at: at, provider: .claude, source: .claudeCode, model: model, tokens: tokens,
                           cacheWrite1h: usage["cache_creation"]["ephemeral_1h_input_tokens"].int,
-                          recordedCost: json["costUSD"].double, project: json["cwd"].string)
+                          recordedCost: recorded, project: json["cwd"].string)
     }
 
     // MARK: omp (~/.omp/agent/sessions/**/*.jsonl)
@@ -71,7 +72,9 @@ nonisolated enum LogParsers {
         default:
             let id = model.lowercased()
             if id.hasPrefix("claude") { return .claude }
-            if id.hasPrefix("gpt-") || id.contains("codex") { return .codex }
+            if id.hasPrefix("gpt-") || id.contains("codex") || id.hasPrefix("o1") || id.hasPrefix("o3") || id.hasPrefix("o4") {
+                return .codex
+            }
             if id.hasPrefix("gemini-") { return .antigravity }
             if id.hasPrefix("muse-") { return .muse }
             return nil
@@ -100,7 +103,7 @@ nonisolated enum LogParsers {
         guard tokens.total > 0 else { return nil }
         // `sequence` is the stream's stable ordinal, so a replayed record yields the same key.
         let stream = json["stream"]["id"].string ?? sessionID
-        let ordinal = json["sequence"].double.map { String(Int($0)) } ?? String(Int(recordedAt))
+        let ordinal = json["sequence"].exists ? String(json["sequence"].int) : String(JSON.safeInt(recordedAt))
         let key = "muse:\(stream):\(ordinal):\(tokens.input):\(tokens.output):\(tokens.cacheRead):\(tokens.cacheWrite)"
         return UsageEntry(key: key, at: at, provider: .muse, source: .museCode, model: model, tokens: tokens,
                           cacheWrite1h: 0, recordedCost: nil, project: project)
@@ -152,8 +155,9 @@ nonisolated enum LogParsers {
         guard info.exists, let at = json["timestamp"].isoDate else { return nil }
         if let model = info["model"].string { state.model = model }
         func fields(_ node: JSON) -> [Int] {
-            [node["input_tokens"].int, node["cached_input_tokens"].int + node["cache_read_input_tokens"].int,
-             node["output_tokens"].int, node["reasoning_output_tokens"].int, node["total_tokens"].int]
+            let cached = node["cached_input_tokens"].exists ? node["cached_input_tokens"].int : node["cache_read_input_tokens"].int
+            return [node["input_tokens"].int, cached,
+                    node["output_tokens"].int, node["reasoning_output_tokens"].int, node["total_tokens"].int]
         }
 
         let root = state.rootID ?? fileStem
@@ -184,5 +188,11 @@ nonisolated enum LogParsers {
 }
 
 extension JSON {
-    nonisolated var int: Int { double.map { Int($0) } ?? 0 }
+    nonisolated var int: Int { double.map(Self.safeInt) ?? 0 }
+
+    nonisolated static func safeInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = min(max(value, Double(Int.min)), Double(Int.max - 1024))
+        return Int(clamped)
+    }
 }

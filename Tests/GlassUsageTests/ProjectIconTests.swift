@@ -45,7 +45,8 @@ import Testing
 
     @Test func onlyFoldersMacOSGuardsNeedPermission() {
         let home = "/Users/me"
-        for path in ["/Users/me/Documents/app", "/Users/me/Desktop", "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/app",
+        for path in ["/Users/me/Documents/app", "/Users/me/documents/app", "/users/me/DESKTOP",
+                     "/Users/me/Desktop", "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/app",
                      "/Users/me/Library/CloudStorage/Dropbox/app", "/Volumes/Work/app"] {
             #expect(ProjectIcons.isProtected(path, home: home), "\(path)")
         }
