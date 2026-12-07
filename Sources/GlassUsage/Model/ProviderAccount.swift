@@ -132,7 +132,7 @@ nonisolated enum ProfileDiscovery {
         let existingKeys = Set(existing.compactMap { account in
             account.normalizedDirectoryPath.map { "\(account.provider.rawValue):\($0)" }
         })
-        let defaultPaths: [ProviderID: Set<String>] = [
+        var defaultPaths: [ProviderID: Set<String>] = [
             .claude: [
                 home.appending(path: ".claude").standardizedFileURL.path,
                 home.appending(path: ".config/claude").standardizedFileURL.path,
@@ -149,6 +149,17 @@ nonisolated enum ProfileDiscovery {
                 home.appending(path: ".config/muse").standardizedFileURL.path,
             ],
         ]
+        func addEnvDefault(_ key: String, provider: ProviderID, suffix: String? = nil) {
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+            let base = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath, isDirectory: true)
+            let url = suffix.map { base.appending(path: $0, directoryHint: .isDirectory) } ?? base
+            defaultPaths[provider, default: []].insert(url.standardizedFileURL.path)
+        }
+        addEnvDefault("CODEX_HOME", provider: .codex)
+        addEnvDefault("GEMINI_HOME", provider: .antigravity)
+        addEnvDefault("GEMINI_HOME", provider: .antigravity, suffix: "antigravity-cli")
+        addEnvDefault("GEMINI_HOME", provider: .antigravity, suffix: "antigravity-acp")
+        addEnvDefault("XDG_CONFIG_HOME", provider: .muse, suffix: "muse")
 
         var seen = Set<String>()
         var results: [Candidate] = []
@@ -239,6 +250,22 @@ nonisolated enum ProfileDiscovery {
                 return nil
             }
 
+            func firstExistingDirectory(_ keys: String...) -> String? {
+                var fallback: String?
+                for key in keys {
+                    guard let raw = config[key] as? String else { continue }
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    if fallback == nil { fallback = trimmed }
+                    let expanded = (trimmed as NSString).expandingTildeInPath
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+                        return trimmed
+                    }
+                }
+                return fallback
+            }
+
             switch driver {
             case "claudeAgent", "claude":
                 if let path = firstNonEmpty("claudeConfigDir", "configDir") {
@@ -246,8 +273,9 @@ nonisolated enum ProfileDiscovery {
                     results.append(Candidate(provider: .claude, label: label, path: path, origin: "T3 Code"))
                 }
             case "codex":
-                // Shadow home holds the secondary account's auth.json when sharing a main CODEX_HOME.
-                if let path = firstNonEmpty("shadowHomePath", "codexHome") {
+                // Shadow home holds the secondary account's auth.json when sharing a main CODEX_HOME;
+                // fall back to codexHome if shadowHomePath doesn't exist on disk.
+                if let path = firstExistingDirectory("shadowHomePath", "codexHome") {
                     let label = displayName.isEmpty ? ProviderAccount.folderLabel(for: path) : displayName
                     results.append(Candidate(provider: .codex, label: label, path: path, origin: "T3 Code"))
                 }

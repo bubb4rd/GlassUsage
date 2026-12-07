@@ -123,9 +123,23 @@ nonisolated enum HTTP {
     static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
         config.httpAdditionalHeaders = ["Accept": "application/json"]
         return URLSession(configuration: config)
     }()
+
+    private static let retryFormatterLock = NSLock()
+    private static let retryFormatters: [DateFormatter] = [
+        "EEE, dd MMM yyyy HH:mm:ss zzz",
+        "EEEE, dd-MMM-yy HH:mm:ss zzz",
+        "EEE MMM d HH:mm:ss yyyy",
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = format
+        return formatter
+    }
 
     static func get(_ url: URL, headers: [String: String], provider: ProviderID) async throws -> JSON {
         var request = URLRequest(url: url)
@@ -134,7 +148,7 @@ nonisolated enum HTTP {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
         case 200..<300: break
-        case 401, 403: throw ProviderError.unauthorized(provider)
+        case 401: throw ProviderError.unauthorized(provider)
         case 429: throw ProviderError.rateLimited(until: retryDate((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")))
         default: throw ProviderError.http(status)
         }
@@ -145,11 +159,12 @@ nonisolated enum HTTP {
     static func retryDate(_ header: String?, now: Date = .now) -> Date? {
         guard let value = header?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
         if let seconds = TimeInterval(value) { return now.addingTimeInterval(max(seconds, 0)) }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return formatter.date(from: value)
+        return retryFormatterLock.withLock {
+            for formatter in retryFormatters {
+                if let date = formatter.date(from: value) { return date }
+            }
+            return nil
+        }
     }
 }
 
@@ -158,6 +173,50 @@ nonisolated enum Shell {
         let status: Int32
         let stdout: String
         let stderr: String
+        var timedOut: Bool = false
+    }
+
+    /// Thread-safe state for coordinating `Process` termination across watchdog, cancellation, and launch.
+    private final class ProcessGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private let process: Process
+        private var launched = false
+        private var terminated = false
+        private var cancelled = false
+        private var _timedOut = false
+
+        init(_ process: Process) { self.process = process }
+
+        var timedOut: Bool { lock.withLock { _timedOut } }
+
+        func launch() throws {
+            let shouldKillNow: Bool = try lock.withLock {
+                if cancelled { throw CancellationError() }
+                try process.run()
+                launched = true
+                return cancelled
+            }
+            if shouldKillNow { terminate(asTimeout: false) }
+        }
+
+        func markExited() {
+            lock.withLock { terminated = true }
+        }
+
+        func terminate(asTimeout: Bool) {
+            let pid: pid_t? = lock.withLock {
+                if asTimeout { _timedOut = true } else { cancelled = true }
+                guard launched, !terminated, process.isRunning else { return nil }
+                process.terminate()
+                return process.processIdentifier
+            }
+            guard let pid, pid > 0 else { return }
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(for: .seconds(2))
+                let shouldKill: Bool = self.lock.withLock { self.launched && !self.terminated && self.process.isRunning }
+                if shouldKill { kill(pid, SIGKILL) }
+            }
+        }
     }
 
     /// Runs a process off the main actor. After `timeout` it's asked to quit, then killed. Output is collected as
@@ -173,16 +232,18 @@ nonisolated enum Shell {
         if let environment { process.environment = environment }
         let stdout = PipeReader()
         let stderr = PipeReader()
+        defer {
+            _ = stdout.finish()
+            _ = stderr.finish()
+        }
         process.standardOutput = stdout.pipe
         process.standardError = stderr.pipe
         process.standardInput = FileHandle.nullDevice
 
+        let guardBox = ProcessGuard(process)
         let watchdog = Task {
             try await Task.sleep(for: .seconds(timeout))
-            guard process.isRunning else { return }
-            process.terminate()
-            try await Task.sleep(for: .seconds(2))
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            guardBox.terminate(asTimeout: true)
         }
         defer { watchdog.cancel() }
         try Task.checkCancellation()
@@ -192,17 +253,21 @@ nonisolated enum Shell {
                     exited.resume(throwing: CancellationError())
                     return
                 }
-                process.terminationHandler = { _ in exited.resume() }
+                process.terminationHandler = { _ in
+                    guardBox.markExited()
+                    exited.resume()
+                }
                 do {
-                    try process.run()
-                    if Task.isCancelled, process.isRunning { process.terminate() }
+                    try guardBox.launch()
                 } catch {
+                    guardBox.markExited()
                     exited.resume(throwing: error)
                 }
             }
         } onCancel: {
-            if process.isRunning { process.terminate() }
+            guardBox.terminate(asTimeout: false)
         }
+        try Task.checkCancellation()
         // The pipes close as the process exits, unless something it started still holds them: wake immediately
         // on EOF and cap waiting at 1 second.
         if !(stdout.isAtEnd && stderr.isAtEnd) {
@@ -219,7 +284,7 @@ nonisolated enum Shell {
             }
         }
         return Output(status: process.terminationStatus, stdout: String(decoding: stdout.finish(), as: UTF8.self),
-                      stderr: String(decoding: stderr.finish(), as: UTF8.self))
+                      stderr: String(decoding: stderr.finish(), as: UTF8.self), timedOut: guardBox.timedOut)
     }
 
     /// Process environment with `executable`'s bin directory prepended to `PATH` so Node/runtime helpers resolve.
@@ -234,6 +299,7 @@ nonisolated enum Shell {
 
     /// Collects a pipe's output as it arrives, until its end or until `finish`.
     private final class PipeReader: @unchecked Sendable {
+        private static let maxBytes = 16 * 1024 * 1024
         let pipe = Pipe()
         private let lock = NSLock()
         private var data = Data()
@@ -251,7 +317,10 @@ nonisolated enum Shell {
                         waiter = nil
                         return w
                     } else {
-                        data.append(chunk)
+                        let remaining = Self.maxBytes - data.count
+                        if remaining > 0 {
+                            data.append(chunk.prefix(remaining))
+                        }
                         return nil
                     }
                 }
@@ -286,6 +355,7 @@ nonisolated enum Shell {
         func finish() -> Data {
             pipe.fileHandleForReading.readabilityHandler = nil
             let (result, toResume): (Data, CheckedContinuation<Void, Never>?) = lock.withLock {
+                ended = true
                 let w = waiter
                 waiter = nil
                 return (data, w)
@@ -301,6 +371,11 @@ nonisolated enum Shell {
         await CommandPaths.shared.resolve(command)
     }
 
+    /// Clears cached CLI misses so newly installed commands are discovered immediately on manual refresh or sign-in.
+    static func clearCommandMisses() async {
+        await CommandPaths.shared.clearMisses()
+    }
+
     fileprivate static func lookUp(_ command: String) async -> String? {
         let home = URL.homeDirectory.path
         let candidates = [
@@ -308,32 +383,51 @@ nonisolated enum Shell {
             "\(home)/.\(command)/local/\(command)",
             "/opt/homebrew/bin/\(command)",
             "/usr/local/bin/\(command)",
+            "\(home)/.bun/bin/\(command)",
+            "\(home)/.cargo/bin/\(command)",
+            "\(home)/.npm-global/bin/\(command)",
+            "/opt/local/bin/\(command)",
         ]
         if let hit = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return hit }
-        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        guard let output = try? await run(shell, ["-lic", "command -v \(command)"], timeout: 10) else { return nil }
-        let path = output.stdout.split(separator: "\n").last.map(String.init)?.trimmingCharacters(in: .whitespaces)
-        guard let path, path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        // Use a POSIX shell when `$SHELL` is a non-POSIX shell (fish/csh/tcsh/nu) where `command -v` or `-lic` fails.
+        let envShell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let shellName = URL(fileURLWithPath: envShell).lastPathComponent
+        let posixShells: Set<String> = ["zsh", "bash", "sh", "ksh", "dash"]
+        let shell = posixShells.contains(shellName) ? envShell : "/bin/zsh"
+        let quoted = "'" + command.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        guard let output = try? await run(shell, ["-lic", "command -v -- \(quoted)"], timeout: 10) else { return nil }
+        let path = output.stdout.split(separator: "\n").reversed()
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
         return path
     }
 }
 
 /// Where each CLI was last found. A found path is reused while it stays executable; a miss is retried
-/// after a few minutes, so installing a CLI is picked up without restarting GlassUsage.
+/// after a few minutes (or on manual refresh), so installing a CLI is picked up without restarting GlassUsage.
 private actor CommandPaths {
     static let shared = CommandPaths()
     private static let missRetry: TimeInterval = 10 * 60
 
     private var found: [String: String] = [:]
     private var missedAt: [String: Date] = [:]
+    private var inFlight: [String: Task<String?, Never>] = [:]
 
     func resolve(_ command: String) async -> String? {
         if let path = found[command], FileManager.default.isExecutableFile(atPath: path) { return path }
         if let missed = missedAt[command], Date.now.timeIntervalSince(missed) < Self.missRetry { return nil }
-        let path = await Shell.lookUp(command)
+        if let task = inFlight[command] { return await task.value }
+        let task = Task { await Shell.lookUp(command) }
+        inFlight[command] = task
+        let path = await task.value
+        inFlight[command] = nil
         found[command] = path
         missedAt[command] = path == nil ? .now : nil
         return path
+    }
+
+    func clearMisses() {
+        missedAt.removeAll()
     }
 }
 
@@ -342,9 +436,20 @@ private actor CommandPaths {
 nonisolated enum ProviderCLI {
     /// Maps a failed run to "not signed in" when the CLI says so, otherwise to its first error line.
     static func failure(_ provider: ProviderID, command: String, output: Shell.Output) -> ProviderError {
+        if output.timedOut {
+            return .commandFailed("`\(command)` timed out.")
+        }
         let text = output.stderr + "\n" + output.stdout
         let lowered = text.lowercased()
-        let signInPhrases = ["not logged in", "not signed in", "log in", "sign in", "login", "unauthenticated", "authentication required"]
+        let rateLimitPhrases = ["rate limit", "rate_limit", "too many requests", "http 429", "status 429"]
+        if rateLimitPhrases.contains(where: lowered.contains) {
+            return .rateLimited(until: nil)
+        }
+        let signInPhrases = [
+            "not logged in", "not signed in", "log in", "sign in",
+            "please login", "login required", "run `muse login`", "run `codex login`",
+            "unauthenticated", "authentication required",
+        ]
         if signInPhrases.contains(where: lowered.contains) { return .notSignedIn(provider) }
         let line = text.split(whereSeparator: \.isNewline).lazy
             .map { $0.trimmingCharacters(in: .whitespaces) }

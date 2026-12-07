@@ -6,8 +6,11 @@ nonisolated enum CodexProvider {
     private static let defaultBaseURL = "https://chatgpt.com/backend-api"
 
     static var codexHome: URL {
-        ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? URL.homeDirectory.appending(path: ".codex")
+        if let raw = ProcessInfo.processInfo.environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+        }
+        return URL.homeDirectory.appending(path: ".codex")
     }
 
     static var authFileURL: URL { codexHome.appending(path: "auth.json") }
@@ -26,7 +29,10 @@ nonisolated enum CodexProvider {
             "Authorization": "Bearer \(token)",
             "User-Agent": "codex_cli_rs",
         ]
-        if let accountID = auth["tokens"]["account_id"].string { headers["ChatGPT-Account-Id"] = accountID }
+        if let accountID = auth["tokens"]["account_id"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !accountID.isEmpty {
+            headers["ChatGPT-Account-Id"] = accountID
+        }
 
         let json = try await HTTP.get(usageURL(in: home), headers: headers, provider: .codex)
         var snapshot = try parseUsage(json, fetchedAt: .now)
@@ -38,6 +44,7 @@ nonisolated enum CodexProvider {
     /// Launches Codex CLI's browser OAuth flow scoped to `profileDirectory` via `CODEX_HOME`.
     static func signIn(profileDirectory: URL) async throws {
         try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true)
+        await Shell.clearCommandMisses()
         guard let codex = await Shell.which("codex") else {
             throw ProviderError.commandNotFound(.codex, command: "codex")
         }
@@ -64,19 +71,29 @@ nonisolated enum CodexProvider {
         return email
     }
 
-    /// Honors `chatgpt_base_url` in config.toml, like the CLI.
-    private static func usageURL(in home: URL) -> URL {
+    /// Honors top-level `chatgpt_base_url` in config.toml, like the CLI. Requires HTTPS so OAuth tokens never leak in cleartext.
+    static func usageURL(in home: URL) -> URL {
+        let fallback = URL(string: defaultBaseURL + "/wham/usage")!
         var base = defaultBaseURL
         if let config = try? String(contentsOf: home.appending(path: "config.toml"), encoding: .utf8) {
-            for line in config.split(separator: "\n") {
+            for line in config.split(whereSeparator: \.isNewline) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("#"), trimmed.hasPrefix("chatgpt_base_url") else { continue }
-                if let match = trimmed.firstMatch(of: /"([^"]+)"/) { base = String(match.1) }
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                // Top-level keys stop once any `[section]` header begins.
+                if trimmed.hasPrefix("[") { break }
+                if let match = trimmed.firstMatch(of: /^chatgpt_base_url\s*=\s*(?:"([^"]+)"|'([^']+)')/) {
+                    base = String(match.1 ?? match.2 ?? "")
+                }
             }
         }
         base = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !base.contains("/backend-api") { base += "/backend-api" }
-        return URL(string: base + "/wham/usage") ?? URL(string: defaultBaseURL + "/wham/usage")!
+        guard let url = URL(string: base + "/wham/usage"),
+              url.scheme?.lowercased() == "https",
+              url.host?.isEmpty == false else {
+            return fallback
+        }
+        return url
     }
 
     static func parseUsage(_ json: JSON, fetchedAt: Date) throws -> ProviderSnapshot {
@@ -92,7 +109,14 @@ nonisolated enum CodexProvider {
             .sorted { $0.duration < $1.duration }
         guard !windows.isEmpty else { throw ProviderError.noQuota(.codex) }
 
-        let plan = json["plan_type"].string.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        let plan = json["plan_type"].string?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+            .map { $0.prefix(1).uppercased() + $0.dropFirst() }
         return ProviderSnapshot(provider: .codex, plan: plan, windows: windows, fetchedAt: fetchedAt)
     }
+}
+
+private nonisolated extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
