@@ -11,8 +11,8 @@ enum Format {
         }
         switch count {
         case ..<1_000: return "\(count)"
-        case ..<1_000_000: return trimmed(Double(count) / 1e3) + "K"
-        case ..<1_000_000_000: return trimmed(Double(count) / 1e6) + "M"
+        case ..<999_950: return trimmed(Double(count) / 1e3) + "K"
+        case ..<999_950_000: return trimmed(Double(count) / 1e6) + "M"
         default: return String(format: "%.2fB", Double(count) / 1e9)
         }
     }
@@ -61,7 +61,7 @@ enum Format {
         if !compact, let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
             return "Tomorrow \(time)"
         }
-        if date.timeIntervalSince(now) < 6.5 * 86_400 {
+        if abs(date.timeIntervalSince(now)) < 6.5 * 86_400 {
             return "\(date.formatted(.dateTime.weekday(.abbreviated))) \(time)"
         }
         let day = date.formatted(.dateTime.month(.abbreviated).day())
@@ -69,17 +69,18 @@ enum Format {
     }
 
     /// A projected time to the nearest hour: "today ~4 PM", "Wed ~4 PM", "Nov 29 ~4 PM". `spoken` writes it out
-    /// for VoiceOver: "today 4 PM", "Wednesday 4 PM".
-    static func hour(_ date: Date, now: Date, spoken: Bool = false, calendar: Calendar = .current) -> String {
+    /// for VoiceOver: "today 4 PM", "Wednesday 4 PM". `compact` keeps the hour for same-day projections ("~4 PM").
+    static func hour(_ date: Date, now: Date, spoken: Bool = false, compact: Bool = false, calendar: Calendar = .current) -> String {
         let hour = calendar.dateInterval(of: .hour, for: date.addingTimeInterval(1800))?.start ?? date
-        let day = if calendar.isDate(hour, inSameDayAs: now) {
-            "today"
-        } else if hour.timeIntervalSince(now) < 6.5 * 86_400 {
-            hour.formatted(.dateTime.weekday(spoken ? .wide : .abbreviated))
-        } else {
-            hour.formatted(.dateTime.month(spoken ? .wide : .abbreviated).day())
+        let hourText = "\(spoken ? "" : "~")\(hour.formatted(.dateTime.hour()))"
+        if calendar.isDate(hour, inSameDayAs: now) {
+            return compact ? hourText : "today \(hourText)"
         }
-        return "\(day) \(spoken ? "" : "~")\(hour.formatted(.dateTime.hour()))"
+        if abs(hour.timeIntervalSince(now)) < 6.5 * 86_400 {
+            return "\(hour.formatted(.dateTime.weekday(spoken ? .wide : .abbreviated))) \(hourText)"
+        }
+        let day = hour.formatted(.dateTime.month(spoken ? .wide : .abbreviated).day())
+        return compact ? day : "\(day) \(hourText)"
     }
 }
 

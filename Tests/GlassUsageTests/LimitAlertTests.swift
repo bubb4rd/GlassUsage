@@ -80,4 +80,29 @@ import Testing
         #expect(alerts.map(\.title) == ["Antigravity Gemini weekly at 60%"])
         #expect(alerts.first?.id == "antigravity/Gemini/weekly")
     }
+
+    @Test func staleRolloverDoesNotSpamAlerts() {
+        var pending: [String: LimitAlertRules.Pending] = [:]
+        let first = LimitAlertRules.evaluate(claude(session: 92, week: 40, sessionReset: 3600),
+                                             threshold: 90, now: now, pending: &pending)
+        #expect(first.count == 1)
+
+        // Reset time has passed, but the provider still returns the stale pre-reset window with the same resetsAt.
+        let stale = LimitAlertRules.evaluate(claude(session: 92, week: 40, sessionReset: 3600),
+                                             threshold: 90, now: now.addingTimeInterval(3700), pending: &pending)
+        #expect(stale.isEmpty, "stale window with the same resetsAt must not fire a reset or duplicate alert")
+        #expect(pending.keys.sorted() == ["claude/session"])
+    }
+
+    @Test func earlyResetWithNewWindowEmitsResetAlert() {
+        var pending: [String: LimitAlertRules.Pending] = [:]
+        _ = LimitAlertRules.evaluate(claude(session: 92, week: 40, sessionReset: 3600),
+                                     threshold: 90, now: now, pending: &pending)
+
+        // Provider advances resetsAt by >5m and drops usage to 5% before the original reset timestamp.
+        let reset = LimitAlertRules.evaluate(claude(session: 5, week: 40, sessionReset: 3600 + 5 * 3600),
+                                             threshold: 90, now: now.addingTimeInterval(600), pending: &pending)
+        #expect(reset.map(\.title) == ["Claude session limit reset"])
+        #expect(pending.isEmpty)
+    }
 }

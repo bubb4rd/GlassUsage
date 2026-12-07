@@ -157,4 +157,25 @@ import Testing
             #expect(size.height <= 66.5, "label wrapped past single-line ring height (\(size.height)pt)")
         }
     }
+
+    @Test func exhaustedWindowReportsRunsOutEvenEarly() {
+        let exhaustedEarly = window(100, resets: Self.date(17, 14, 30), duration: Self.session)
+        expectRunsOut(exhaustedEarly.pace(at: now), emptyAt: now, lockout: Self.date(17, 14, 30).timeIntervalSince(now))
+    }
+
+    @MainActor @Test func formatTokensAndClockEdgeCases() {
+        #expect(Format.tokens(999_949) == "999.9K")
+        #expect(Format.tokens(999_950) == "1M")
+        #expect(Format.tokens(999_949_999) == "999.9M")
+        #expect(Format.tokens(999_950_000) == "1.00B")
+
+        let twoWeeksAgo = Self.date(3, 14, 0)
+        let pastClock = Format.clock(twoWeeksAgo, now: now, compact: false, calendar: Self.calendar)
+        #expect(pastClock.contains("Nov"), "dates older than 6.5 days must include month/day, got \(pastClock)")
+
+        let laterToday = Self.date(17, 15, 0)
+        let compactHour = Format.hour(laterToday, now: now, compact: true, calendar: Self.calendar)
+        #expect(compactHour.hasPrefix("~"), "same-day compact hour keeps time of day, got \(compactHour)")
+        #expect(!compactHour.contains("Nov"))
+    }
 }

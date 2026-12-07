@@ -245,7 +245,9 @@ nonisolated extension MenuBarIcon {
     var span: IconSpan? {
         if let inner {
             return outer.window == .long && inner.window == .session
-                && inner.provider == outer.provider && inner.accountID == outer.accountID ? .both : nil
+                && inner.provider == outer.provider
+                && inner.accountID == outer.accountID
+                && inner.group == outer.group ? .both : nil
         }
         return switch outer.window {
         case .session: .session

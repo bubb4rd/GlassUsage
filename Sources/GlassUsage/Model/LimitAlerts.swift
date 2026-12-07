@@ -10,6 +10,8 @@ enum LimitAlertRules {
         let label: String
         /// The reset the alerted window was heading for; nil when the provider gave none.
         let resetsAt: Date?
+        /// Alert threshold that triggered this pending entry; nil for entries saved before threshold tracking.
+        var threshold: Double? = nil
     }
 
     struct Alert: Equatable {
@@ -27,19 +29,40 @@ enum LimitAlertRules {
         // Resets first, so a window whose new period is already past the level can alert again.
         for (key, sent) in pending.sorted(by: { $0.key < $1.key }) where key.hasPrefix(prefix) {
             let window = snapshot.windows.first { prefix + $0.id == key }
-            // Without a reset time, the window counts as reset once it's back under the level (or gone).
-            let didReset = sent.resetsAt.map { $0 <= now } ?? (window.map { $0.percent < threshold } ?? true)
-            guard didReset else { continue }
-            pending[key] = nil
-            alerts.append(Alert(id: key, title: "\(sent.label) limit reset",
-                                body: "Back to \(Format.percent(window?.percent ?? 0)) used."))
+            let didReset: Bool
+            if let sentReset = sent.resetsAt {
+                if sentReset <= now {
+                    // Guard against stale backend responses that still return the old reset timestamp and high percent
+                    // just after rollover — otherwise each poll would fire both a reset alert and a new near-limit alert.
+                    let sameStaleWindow = window.map { $0.percent >= threshold && $0.resetsAt == sentReset } ?? false
+                    didReset = !sameStaleWindow
+                } else if let window, window.percent < threshold,
+                          let newReset = window.resetsAt, newReset.timeIntervalSince(sentReset) > 60 {
+                    // Provider rotated to a new window earlier than previously advertised.
+                    didReset = true
+                } else {
+                    didReset = false
+                }
+            } else {
+                // Without a reset time, the window counts as reset once it's back under the level (or gone).
+                didReset = window.map { $0.percent < threshold } ?? true
+            }
+            if didReset {
+                pending[key] = nil
+                alerts.append(Alert(id: key, title: "\(sent.label) limit reset",
+                                    body: "Back to \(Format.percent(window?.percent ?? 0)) used."))
+            } else if let priorThreshold = sent.threshold, threshold > priorThreshold {
+                // User raised the alert threshold (e.g. 50% -> 90%): clear the lower-threshold record
+                // without a spurious reset alert so crossing the higher threshold still notifies.
+                pending[key] = nil
+            }
         }
 
         for window in snapshot.windows where window.percent >= threshold {
             let key = prefix + window.id
             guard pending[key] == nil else { continue }
             let label = label(snapshot.provider, accountLabel: accountLabel, window)
-            pending[key] = Pending(label: label, resetsAt: window.resetsAt)
+            pending[key] = Pending(label: label, resetsAt: window.resetsAt, threshold: threshold)
             let body = window.resetsAt.map { "Resets in \(Format.until($0, now: now)), \(Format.clock($0, now: now))." }
                 ?? "Close to the limit."
             alerts.append(Alert(id: key, title: "\(label) at \(Format.percent(window.percent))", body: body))
@@ -60,6 +83,8 @@ enum LimitAlertRules {
 final class LimitAlerts: NSObject, UNUserNotificationCenterDelegate {
     /// Notifications for GlassUsage are turned off in System Settings.
     private(set) var isBlocked = false
+    /// Called on the main actor when the user clicks a delivered limit notification.
+    @ObservationIgnored var onNotificationClick: (@MainActor () -> Void)?
 
     @ObservationIgnored private let center: UNUserNotificationCenter?
     @ObservationIgnored private var pending: [String: LimitAlertRules.Pending]
@@ -106,10 +131,19 @@ final class LimitAlerts: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Drops any pending reset alerts for an account that was removed.
+    /// Drops any pending reset alerts for an account that was removed or disabled.
     func clearPending(accountID: String) {
         let prefix = accountID + "/"
         let keys = pending.keys.filter { $0.hasPrefix(prefix) }
+        guard !keys.isEmpty else { return }
+        for key in keys { pending[key] = nil }
+        save()
+    }
+
+    /// Drops pending reset alerts for multiple accounts at once (e.g. when disabling a provider).
+    func clearPending(accountIDs: [String]) {
+        let prefixes = accountIDs.map { $0 + "/" }
+        let keys = pending.keys.filter { key in prefixes.contains { key.hasPrefix($0) } }
         guard !keys.isEmpty else { return }
         for key in keys { pending[key] = nil }
         save()
@@ -125,5 +159,14 @@ final class LimitAlerts: NSObject, UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         [.banner, .sound]
+    }
+
+    /// Open the GlassUsage panel when the user clicks a limit notification.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        await MainActor.run {
+            self.onNotificationClick?()
+        }
     }
 }

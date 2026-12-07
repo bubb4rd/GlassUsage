@@ -21,7 +21,7 @@ final class UsageStore {
     /// Near-limit and reset notifications for tracked providers.
     let alerts = LimitAlerts()
 
-    private var loop: Task<Void, Never>?
+    @ObservationIgnored private var loop: Task<Void, Never>?
     /// Accounts the usage service rate limited: when to ask again, and how many limits in a row.
     @ObservationIgnored private var backoff: [String: (until: Date, strikes: Int)] = [:]
     @ObservationIgnored private var signInTasks: [String: Task<Void, Never>] = [:]
@@ -29,19 +29,28 @@ final class UsageStore {
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private let pathQueue = DispatchQueue(label: "glassusage.network", qos: .utility)
     @ObservationIgnored private var isOnline: Bool?
-    @ObservationIgnored private var summaryCache: (
-        version: Int, providers: [ProviderID], range: SpendRange, unit: SpendUnit, cachedAt: Date, summary: SpendSummary
-    )?
+    @ObservationIgnored private var pendingForceRefresh = false
+    @ObservationIgnored private var needsRescan = false
+    @ObservationIgnored private var fetchGeneration: [String: Int] = [:]
+
+    private struct SummaryCacheKey: Hashable {
+        let providers: [ProviderID]
+        let range: SpendRange
+        let unit: SpendUnit
+    }
+    @ObservationIgnored private var summaryCacheVersion = -1
+    @ObservationIgnored private var summaryCacheDay: Date?
+    @ObservationIgnored private var summaryCache: [SummaryCacheKey: SpendSummary] = [:]
     private static let snapshotsKey = "lastSnapshots"
 
     init(settings: AppSettings) {
         self.settings = settings
         restoreSnapshots()
-        observeScanTriggers()
+        observeSettingsChanges()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             // Readings from before the sleep are stale; give the network a moment to come back first.
-            MainActor.assumeIsolated { self?.start(after: .seconds(5)) }
+            MainActor.assumeIsolated { self?.start(after: .seconds(5), force: true) }
         }
         // Waking often beats the network back by more than those 5 s; refresh again once it's up, rather than
         // leaving the failed readings until the next interval. Run the monitor off the main queue and only hop
@@ -52,10 +61,22 @@ final class UsageStore {
                 guard let self else { return }
                 let wasOffline = self.isOnline == false
                 self.isOnline = online
-                if online, wasOffline { self.start(after: .seconds(2)) }
+                if online, wasOffline { self.start(after: .seconds(2), force: true) }
             }
         }
         pathMonitor.start(queue: pathQueue)
+    }
+
+    func shutdown() {
+        loop?.cancel()
+        loop = nil
+        for task in signInTasks.values { task.cancel() }
+        signInTasks.removeAll()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        pathMonitor.cancel()
     }
 
     func state(forAccount accountID: String) -> ProviderState {
@@ -66,37 +87,47 @@ final class UsageStore {
         state(forAccount: settings.activeAccount(for: provider).id)
     }
 
-    /// Memoized `SpendSummary` for the current `localReports`, invalidated only when reports change,
-    /// inputs change, or the calendar day rolls over.
+    /// Memoized `SpendSummary` for the current `localReports`, invalidated only when reports change
+    /// or the calendar day rolls over. Keeps all visited range/unit combinations cached for O(1) tab switches.
     func spendSummary(providers: [ProviderID], range: SpendRange, unit: SpendUnit) -> SpendSummary {
         let version = localReportsVersion
-        if let cache = summaryCache,
-           cache.version == version,
-           cache.providers == providers,
-           cache.range == range,
-           cache.unit == unit,
-           Calendar.current.isDateInToday(cache.cachedAt) {
-            return cache.summary
+        let today = Calendar.current.startOfDay(for: .now)
+        if summaryCacheVersion != version || summaryCacheDay != today {
+            summaryCache.removeAll(keepingCapacity: true)
+            summaryCacheVersion = version
+            summaryCacheDay = today
+        }
+        let key = SummaryCacheKey(providers: providers, range: range, unit: unit)
+        if let cached = summaryCache[key] {
+            return cached
         }
         let summary = SpendSummary(reports: providers.compactMap { localReports[$0] }, range: range, unit: unit)
-        summaryCache = (version, providers, range, unit, .now, summary)
+        summaryCache[key] = summary
         return summary
     }
 
-    /// Turning on `readProtectedFolders` can merge projects in Documents into their repositories, and turning on
-    /// `showSpend` needs logs immediately when they were skipped while Spend was hidden.
-    private func observeScanTriggers() {
+    /// Watches settings that affect log scanning (`readProtectedFolders`, `showSpend`) and pending alerts
+    /// (`enabledProviders`) so toggling them takes effect immediately.
+    private func observeSettingsChanges() {
         let wasShowingSpend = settings.showSpend
         let wasReadingProtected = settings.readProtectedFolders
+        let wasEnabled = Set(settings.enabledProviders)
         withObservationTracking {
             _ = settings.readProtectedFolders
             _ = settings.showSpend
+            _ = settings.enabledProviders
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 let nowShowingSpend = self.settings.showSpend
                 let nowReadingProtected = self.settings.readProtectedFolders
-                self.observeScanTriggers()
+                let nowEnabled = Set(self.settings.enabledProviders)
+                self.observeSettingsChanges()
+                let disabled = wasEnabled.subtracting(nowEnabled)
+                if !disabled.isEmpty {
+                    let ids = disabled.flatMap { self.settings.accounts(for: $0).map(\.id) }
+                    self.alerts.clearPending(accountIDs: ids)
+                }
                 if nowShowingSpend && (!wasShowingSpend || nowReadingProtected != wasReadingProtected) {
                     await self.scanLocalLogs()
                 }
@@ -116,16 +147,20 @@ final class UsageStore {
             if let explicit = ring.accountID, let match = list.first(where: { $0.id == explicit }) {
                 return (state(forAccount: match.id), match.displayLabel)
             }
-            // No specific account pinned: follow whichever account is closest to its limit.
-            let best = list.max { a, b in
-                let aPct = state(forAccount: a.id).snapshot?.current(at: now)
-                    .menuBarReading(preferring: ring.group).mostConstrained?.percent ?? -1
-                let bPct = state(forAccount: b.id).snapshot?.current(at: now)
-                    .menuBarReading(preferring: ring.group).mostConstrained?.percent ?? -1
-                return aPct < bPct
+            // No specific account pinned: follow whichever account is closest to the ring's target window limit.
+            let ringPercent: (ProviderAccount) -> Double = { account in
+                guard let reading = self.state(forAccount: account.id).snapshot?.current(at: now)
+                    .menuBarReading(preferring: ring.group) else { return -1 }
+                let window: UsageWindow? = switch ring.window {
+                case .session: reading.sessionWindow
+                case .long: reading.longWindow
+                case .closest: reading.mostConstrained
+                }
+                return window?.percent ?? -1
             }
+            let best = list.max { ringPercent($0) < ringPercent($1) }
             let chosen: ProviderAccount
-            if let best, state(forAccount: best.id).snapshot != nil {
+            if let best, ringPercent(best) >= 0 {
                 chosen = best
             } else {
                 chosen = settings.activeAccount(for: ring.provider)
@@ -135,23 +170,28 @@ final class UsageStore {
     }
 
     /// (Re)starts the refresh loop: a refresh now (or after `delay`), then one per refresh interval.
-    func start(after delay: Duration = .zero) {
+    func start(after delay: Duration = .zero, force: Bool = false) {
         loop?.cancel()
         loop = Task { [weak self] in
-            try? await Task.sleep(for: delay)
+            if delay > .zero {
+                try? await Task.sleep(for: delay, clock: .suspending)
+            }
+            var nextForce = force
             while !Task.isCancelled {
                 guard let self else { return }
                 // Its own task, so restarting the loop (wake, a new interval) doesn't cancel a refresh mid-request
                 // and show its providers as failed.
-                await Task { await self.refresh() }.value
-                try? await Task.sleep(for: .seconds(self.nextRefreshDelay()))
+                let useForce = nextForce
+                nextForce = false
+                await Task { await self.refresh(force: useForce) }.value
+                try? await Task.sleep(for: .seconds(self.nextRefreshDelay()), clock: .suspending)
             }
         }
     }
 
     /// The refresh interval, cut short so a fresh reading lands just after a window resets.
     private func nextRefreshDelay(now: Date = .now) -> TimeInterval {
-        let interval = TimeInterval(settings.refreshMinutes * 60)
+        let interval = TimeInterval(max(2, settings.refreshMinutes) * 60)
         let reset = settings.enabledAccounts.compactMap { states[$0.id]?.snapshot?.nextReset(after: now) }.min()
         guard let reset else { return interval }
         return min(interval, max(reset.timeIntervalSince(now) + 5, 30))
@@ -164,44 +204,75 @@ final class UsageStore {
         Task { await refresh() }
     }
 
-    func refresh() async {
-        guard !isRefreshing else { return }
+    func refresh(force: Bool = false) async {
+        if isRefreshing {
+            if force { pendingForceRefresh = true }
+            return
+        }
         isRefreshing = true
-        defer {
-            isRefreshing = false
-            lastRefresh = .now
-        }
-        // Log scanning is independent of the network; skip it entirely while Spend is turned off.
-        if settings.showSpend {
-            Task { await scanLocalLogs() }
-        }
-        let now = Date.now
-        let accounts = settings.enabledAccounts
-        await withTaskGroup(of: (ProviderAccount, Result<ProviderSnapshot, ProviderError>).self) { group in
-            // A rate-limited account keeps its reading and error until its backoff ends, even on ⌘R.
-            for account in accounts where (backoff[account.id]?.until ?? .distantPast) <= now {
-                states[account.id, default: ProviderState()].isLoading = true
-                group.addTask { (account, await Self.fetch(account)) }
+        var runForce = force
+        defer { isRefreshing = false }
+
+        repeat {
+            pendingForceRefresh = false
+            if runForce {
+                await Shell.clearCommandMisses()
             }
-            for await (account, result) in group {
-                apply(result, for: account, now: now)
+            // Log scanning is independent of the network; skip it entirely while Spend is turned off.
+            if settings.showSpend {
+                Task { await scanLocalLogs() }
             }
-        }
-        persistSnapshots()
+            let startNow = Date.now
+            let accounts = settings.enabledAccounts
+            let eligible = accounts.filter { (backoff[$0.id]?.until ?? .distantPast) <= startNow }
+
+            var generations: [String: Int] = [:]
+            if !eligible.isEmpty {
+                var updatedStates = states
+                for account in eligible {
+                    let gen = (fetchGeneration[account.id] ?? 0) + 1
+                    fetchGeneration[account.id] = gen
+                    generations[account.id] = gen
+                    updatedStates[account.id, default: ProviderState()].isLoading = true
+                }
+                states = updatedStates
+            }
+
+            var anyFetched = false
+            await withTaskGroup(of: (ProviderAccount, Result<ProviderSnapshot, ProviderError>).self) { group in
+                // A rate-limited account keeps its reading and error until its backoff ends, even on ⌘R.
+                for account in eligible {
+                    let forceFetch = runForce
+                    group.addTask { (account, await Self.fetch(account, forceRefresh: forceFetch)) }
+                }
+                for await (account, result) in group {
+                    anyFetched = true
+                    apply(result, for: account, generation: generations[account.id] ?? 0, now: .now)
+                }
+            }
+            if anyFetched {
+                lastRefresh = .now
+                persistSnapshots()
+            }
+            runForce = pendingForceRefresh
+        } while pendingForceRefresh
     }
 
     /// Fetches a single account immediately (after linking a profile or completing sign-in).
     func refresh(account: ProviderAccount) async {
-        let now = Date.now
+        let gen = (fetchGeneration[account.id] ?? 0) + 1
+        fetchGeneration[account.id] = gen
         states[account.id, default: ProviderState()].isLoading = true
-        let result = await Self.fetch(account)
-        apply(result, for: account, now: now)
+        let result = await Self.fetch(account, forceRefresh: true)
+        apply(result, for: account, generation: gen, now: .now)
         persistSnapshots()
     }
 
-    private func apply(_ result: Result<ProviderSnapshot, ProviderError>, for account: ProviderAccount, now: Date) {
-        // Ignore late results if the account was removed while the fetch was in flight.
-        guard let current = settings.account(id: account.id) else { return }
+    private func apply(_ result: Result<ProviderSnapshot, ProviderError>, for account: ProviderAccount,
+                       generation: Int, now: Date) {
+        // Ignore late results if the account was removed or superseded by a newer fetch while in flight.
+        guard let current = settings.account(id: account.id),
+              fetchGeneration[account.id] == generation else { return }
         var state = states[account.id, default: ProviderState()]
         state.isLoading = false
         switch result {
@@ -211,12 +282,12 @@ final class UsageStore {
             state.error = nil
             backoff[account.id] = nil
             let accountLabel = settings.accounts(for: current.provider).count > 1 ? current.displayLabel : nil
-            alerts.check(snapshot, accountLabel: accountLabel, level: settings.limitAlert)
+            alerts.check(snapshot, accountLabel: accountLabel, level: settings.limitAlert, now: now)
         case .failure(.rateLimited(let until)):
-            // The service's Retry-After when it sends one, else 5, 10, 20… minutes, at most an hour.
+            // The service's Retry-After when it sends one (clamped to 30 s…1 h), else 5, 10, 20… minutes, at most an hour.
             let strikes = (backoff[account.id]?.strikes ?? 0) + 1
             let fallback = now.addingTimeInterval(min(300 * pow(2, Double(strikes - 1)), 3600))
-            let retryAt = min(until ?? fallback, now.addingTimeInterval(3600))
+            let retryAt = max(now.addingTimeInterval(30), min(until ?? fallback, now.addingTimeInterval(3600)))
             backoff[account.id] = (retryAt, strikes)
             state.error = .rateLimited(until: retryAt)
         case .failure(let error):
@@ -304,9 +375,18 @@ final class UsageStore {
         signInErrors[account.id] = nil
         states[account.id] = nil
         backoff[account.id] = nil
+        fetchGeneration[account.id] = nil
         alerts.clearPending(accountID: account.id)
-        if account.isManaged, let dir = account.profileDirectoryURL {
-            Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) {
+            switch account.provider {
+            case .claude:
+                await ClaudeProvider.forgetAccount(account)
+            case .antigravity:
+                await AntigravityProvider.forgetAccount(accountID: account.id)
+            case .codex, .muse:
+                break
+            }
+            if account.isManaged, let dir = account.profileDirectoryURL {
                 try? FileManager.default.removeItem(at: dir)
             }
         }
@@ -317,14 +397,20 @@ final class UsageStore {
     }
 
     func scanLocalLogs() async {
-        guard !isScanningLogs else { return }
+        if isScanningLogs {
+            needsRescan = true
+            return
+        }
         isScanningLogs = true
         defer { isScanningLogs = false }
         var readProtected: Bool
         var accounts: [ProviderAccount]
         repeat {
+            needsRescan = false
             readProtected = settings.readProtectedFolders
-            accounts = settings.enabledAccounts
+            // Pass all configured accounts (not only enabled ones) so toggling a provider off temporarily
+            // does not evict its secondary accounts' parsed log caches on disk.
+            accounts = settings.accounts
             let updated = await LocalUsageScanner.shared.scan(
                 readProtectedFolders: readProtected,
                 accounts: accounts,
@@ -338,16 +424,16 @@ final class UsageStore {
                 localReports = updated
                 localReportsVersion += 1
             }
-        } while readProtected != settings.readProtectedFolders || accounts != settings.enabledAccounts
+        } while needsRescan || readProtected != settings.readProtectedFolders || accounts != settings.accounts
     }
 
     @concurrent
-    private nonisolated static func fetch(_ account: ProviderAccount) async -> Result<ProviderSnapshot, ProviderError> {
+    private nonisolated static func fetch(_ account: ProviderAccount, forceRefresh: Bool = false) async -> Result<ProviderSnapshot, ProviderError> {
         do {
             switch account.provider {
-            case .claude: return .success(try await ClaudeProvider.fetch(account: account))
+            case .claude: return .success(try await ClaudeProvider.fetch(account: account, forceRefresh: forceRefresh))
             case .codex: return .success(try await CodexProvider.fetch(account: account))
-            case .antigravity: return .success(try await AntigravityProvider.fetch(account: account))
+            case .antigravity: return .success(try await AntigravityProvider.fetch(account: account, forceRefresh: forceRefresh))
             case .muse: return .success(try await MuseProvider.fetch(account: account))
             }
         } catch let error as ProviderError {
@@ -386,7 +472,8 @@ final class UsageStore {
     private func restoreSnapshots() {
         guard let data = UserDefaults.standard.data(forKey: Self.snapshotsKey),
               let snapshots = try? JSONDecoder().decode([ProviderSnapshot].self, from: data) else { return }
-        for snapshot in snapshots {
+        let knownIDs = Set(settings.accounts.map(\.id))
+        for snapshot in snapshots where knownIDs.contains(snapshot.resolvedAccountID) {
             states[snapshot.resolvedAccountID] = ProviderState(snapshot: snapshot)
         }
     }

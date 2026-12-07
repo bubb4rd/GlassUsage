@@ -71,7 +71,10 @@ nonisolated extension UsageWindow {
     /// Projects the use so far across the whole window. Read it on `ProviderSnapshot.current(at:)` windows, so a
     /// window whose reset has passed (no reset time) has no projection.
     func pace(at now: Date) -> Pace? {
-        guard let resetsAt, duration > 0 else { return nil }
+        guard let resetsAt, duration > 0, resetsAt > now else { return nil }
+        if percent >= 100 {
+            return .runsOut(emptyAt: now, lockout: resetsAt.timeIntervalSince(now))
+        }
         let elapsed = min(max(1 - resetsAt.timeIntervalSince(now) / duration, 0), 1)
         guard elapsed >= 0.15, percent > 0 else { return .early }
         let projected = fraction / elapsed
@@ -125,7 +128,7 @@ nonisolated struct ProviderSnapshot: Codable, Hashable, Sendable {
     var sessionWindow: UsageWindow? { windows.first { $0.key == "session" } }
 
     /// The longest window: the week, or the month on some Codex plans. Of a `menuBarReading`, like `sessionWindow`.
-    var longWindow: UsageWindow? { windows.last { $0.key != "session" } }
+    var longWindow: UsageWindow? { windows.filter { $0.key != "session" }.max { $0.duration < $1.duration } }
 
     /// The reading as of `now`: a window whose reset has passed reads 0% with no known reset until the next
     /// fetch, so an old reading never shows a limit that has already reset.

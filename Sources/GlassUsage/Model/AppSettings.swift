@@ -125,7 +125,7 @@ final class AppSettings {
             defaults.set(Self.encode(layout), forKey: Keys.menuBarLayout)
         }
         customMenuBarLayout = Self.decode(defaults.data(forKey: Keys.customMenuBarLayout))
-        refreshMinutes = defaults.integer(forKey: Keys.refresh)
+        refreshMinutes = max(2, defaults.integer(forKey: Keys.refresh))
         showSpend = defaults.bool(forKey: Keys.spend)
         spendView = SpendView(rawValue: defaults.string(forKey: Keys.spendView) ?? "") ?? .ledger
         // Graphite for new installs. A Mac that has run GlassUsage before (its support folder holds the price
