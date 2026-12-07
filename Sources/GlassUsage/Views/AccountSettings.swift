@@ -4,25 +4,43 @@ import SwiftUI
 /// Multi-account management inside Settings' Limits card: stays a single compact row until the user adds
 /// another account, then shows each provider's accounts with inline rename, CLI sign-in, folder linking,
 /// and one-click discovery of existing local CLI / T3 Code profiles.
-extension SettingsView {
-    @ViewBuilder
-    var accountsBlock: some View {
+struct AccountsSection: View {
+    let store: UsageStore
+    @Binding var isModalOpen: Bool
+
+    @State private var addingAccount = false
+    @State private var addProvider: ProviderID = .claude
+    @State private var newAccountLabel = ""
+    @State private var renamingAccountID: String?
+    @State private var renameDraft = ""
+    @State private var discoveredProfiles: [ProfileDiscovery.Candidate] = []
+    @State private var discoveryGeneration = 0
+    @State private var statusMessage: String?
+    @FocusState private var addFieldFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         let settings = store.settings
         let hasMultiple = settings.hasMultipleAccounts
         let showingRows = hasMultiple || addingAccount || !store.signingInAccountIDs.isEmpty
 
-        row("Accounts") {
+        SettingsRow("Accounts") {
             Button {
-                withAnimation(UsagePanelView.resize) {
+                withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
                     addingAccount.toggle()
                     if addingAccount {
                         addProvider = settings.enabledProviders.first ?? .claude
                         newAccountLabel = ""
+                        statusMessage = nil
                     } else {
                         renamingAccountID = nil
+                        statusMessage = nil
                     }
                 }
-                if addingAccount { refreshDiscoveredProfiles() }
+                if addingAccount {
+                    discoveryGeneration += 1
+                    addFieldFocused = true
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: addingAccount ? "checkmark" : "plus")
@@ -34,6 +52,7 @@ extension SettingsView {
             }
             .buttonStyle(.plain)
             .help(addingAccount ? "Close account editor" : "Add another account via sign-in or a local CLI profile folder")
+            .accessibilityLabel(addingAccount ? "Done editing accounts" : "Add account")
         }
 
         if showingRows {
@@ -51,6 +70,16 @@ extension SettingsView {
 
         if addingAccount {
             addAccountComposer
+                .task(id: discoveryGeneration) {
+                    let existing = store.settings.accounts
+                    let found = await Task.detached(priority: .userInitiated) {
+                        ProfileDiscovery.discover(existing: existing)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
+                        discoveredProfiles = found
+                    }
+                }
         }
     }
 
@@ -96,11 +125,11 @@ extension SettingsView {
             onSignIn: { store.startSignIn(for: account) },
             onCancelSignIn: { store.cancelSignIn(for: account.id) },
             onRemove: {
-                withAnimation(UsagePanelView.resize) {
+                withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
                     if renamingAccountID == account.id { renamingAccountID = nil }
                     store.removeAccount(account)
                 }
-                if addingAccount { refreshDiscoveredProfiles() }
+                if addingAccount { discoveryGeneration += 1 }
             }
         )
     }
@@ -110,6 +139,7 @@ extension SettingsView {
         let relevantDiscovered = discoveredProfiles
         VStack(alignment: .leading, spacing: 8) {
             Rectangle().fill(Theme.hair).frame(height: 0.5)
+                .accessibilityHidden(true)
 
             // Provider picker
             HStack(spacing: 4) {
@@ -129,6 +159,8 @@ extension SettingsView {
                     }
                     .buttonStyle(.plain)
                     .help(provider.displayName)
+                    .accessibilityLabel(provider.displayName)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
                 Spacer(minLength: 0)
             }
@@ -141,7 +173,10 @@ extension SettingsView {
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Theme.fill2))
+                    .focused($addFieldFocused)
+                    .onAppear { addFieldFocused = true }
                     .onSubmit { signInNewAccount() }
+                    .onExitCommand { closeComposer() }
 
                 Button(action: signInNewAccount) {
                     HStack(spacing: 4) {
@@ -175,6 +210,20 @@ extension SettingsView {
                 .accessibilityLabel("Link profile folder")
             }
 
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+                    .task(id: statusMessage) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            self.statusMessage = nil
+                        }
+                    }
+            }
+
             // One-click import for discovered local CLI / T3 Code profiles
             if !relevantDiscovered.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
@@ -184,11 +233,11 @@ extension SettingsView {
                     FlowLayout(spacing: 5) {
                         ForEach(relevantDiscovered) { candidate in
                             Button {
-                                withAnimation(UsagePanelView.resize) {
+                                withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
                                     store.addLinkedAccount(provider: candidate.provider, label: candidate.label, path: candidate.path)
                                     discoveredProfiles.removeAll { $0.id == candidate.id }
                                 }
-                                refreshDiscoveredProfiles()
+                                discoveryGeneration += 1
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "plus").font(.system(size: 8.5, weight: .bold)).foregroundStyle(.secondary)
@@ -201,6 +250,7 @@ extension SettingsView {
                             }
                             .buttonStyle(.plain)
                             .help("Link \(candidate.provider.displayName) profile at \(ProviderAccount.abbreviatingHome(candidate.path))")
+                            .accessibilityLabel("Link \(candidate.provider.displayName) \(candidate.label) from \(candidate.origin)")
                         }
                     }
                 }
@@ -211,12 +261,21 @@ extension SettingsView {
         .padding(.bottom, 10)
     }
 
+    private func closeComposer() {
+        withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
+            addingAccount = false
+            renamingAccountID = nil
+            statusMessage = nil
+        }
+    }
+
     private func signInNewAccount() {
         let fallback = nextDefaultLabel(for: addProvider)
         let label = newAccountLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        withAnimation(UsagePanelView.resize) {
+        withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
             store.addManagedAccount(provider: addProvider, label: label.isEmpty ? fallback : label)
             newAccountLabel = ""
+            statusMessage = nil
         }
     }
 
@@ -237,26 +296,15 @@ extension SettingsView {
             Task { @MainActor in
                 isModalOpen = false
                 guard response == .OK, let url = panel.url else { return }
+                let normalized = URL(fileURLWithPath: url.path).standardizedFileURL.path
+                let alreadyLinked = store.settings.accounts(for: provider).contains { $0.normalizedDirectoryPath == normalized }
                 let label = customLabel.isEmpty ? ProviderAccount.folderLabel(for: url.path) : customLabel
-                withAnimation(UsagePanelView.resize) {
+                withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
                     store.addLinkedAccount(provider: provider, label: label, path: url.path)
                     newAccountLabel = ""
+                    statusMessage = alreadyLinked ? "Already linked — refreshed." : nil
                 }
-                refreshDiscoveredProfiles()
-            }
-        }
-    }
-
-    /// Scans local CLI and T3 Code profile directories off the main actor so opening or editing accounts
-    /// never stalls the panel's resize animation.
-    private func refreshDiscoveredProfiles() {
-        let existing = store.settings.accounts
-        Task {
-            let found = await Task.detached(priority: .userInitiated) {
-                ProfileDiscovery.discover(existing: existing)
-            }.value
-            withAnimation(UsagePanelView.resize) {
-                discoveredProfiles = found
+                discoveryGeneration += 1
             }
         }
     }
@@ -285,6 +333,10 @@ private struct AccountRowView: View {
     let onRemove: () -> Void
 
     @State private var hovering = false
+    @State private var confirmingRemove = false
+    @FocusState private var renameFocused: Bool
+    @Environment(\.panelRevealed) private var revealed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 6) {
@@ -296,24 +348,62 @@ private struct AccountRowView: View {
                     .padding(.horizontal, 6)
                     .frame(height: 22)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fill2))
+                    .focused($renameFocused)
                     .onSubmit(onCommitRename)
                     .onExitCommand(perform: onCancelRename)
+                    .onAppear { renameFocused = true }
                 Button(action: onCommitRename) {
                     Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(Theme.good)
                         .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .pointingHand()
                 .help("Save name")
+                .accessibilityLabel("Save name")
                 Button(action: onCancelRename) {
                     Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .pointingHand()
                 .help("Cancel")
+                .accessibilityLabel("Cancel rename")
+            } else if confirmingRemove {
+                Text("Remove \(account.displayLabel)?")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    confirmingRemove = false
+                    onRemove()
+                } label: {
+                    Text("Remove")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.critical))
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+                .help("Delete this isolated profile and sign out")
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { confirmingRemove = false }
+                } label: {
+                    Text("Cancel")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .frame(height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
             } else {
                 Text(account.displayLabel)
                     .font(.system(size: 11.5, weight: .medium))
@@ -353,8 +443,17 @@ private struct AccountRowView: View {
                         .buttonStyle(.plain)
                         .pointingHand()
                         .help("Rename account")
+                        .accessibilityLabel("Rename \(account.displayLabel)")
                         if canRemove {
-                            Button(action: onRemove) {
+                            Button {
+                                if account.isManaged {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                                        confirmingRemove = true
+                                    }
+                                } else {
+                                    onRemove()
+                                }
+                            } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(.secondary)
@@ -363,7 +462,12 @@ private struct AccountRowView: View {
                             }
                             .buttonStyle(.plain)
                             .pointingHand()
-                            .help("Remove \(account.displayLabel)")
+                            .help(account.isManaged
+                                ? "Remove \(account.displayLabel)"
+                                : "Unlink \(account.displayLabel) (files stay on disk)")
+                            .accessibilityLabel(account.isManaged
+                                ? "Remove \(account.displayLabel)"
+                                : "Unlink \(account.displayLabel)")
                         }
                     }
                 }
@@ -371,10 +475,37 @@ private struct AccountRowView: View {
         }
         .padding(.horizontal, 6)
         .frame(height: 28)
-        .background(RoundedRectangle(cornerRadius: 7).fill(hovering ? Theme.fill1 : .clear))
+        .background(RoundedRectangle(cornerRadius: 7).fill(hovering || confirmingRemove ? Theme.fill1 : .clear))
         .contentShape(RoundedRectangle(cornerRadius: 7))
         .onHover { hovering = $0 }
+        .onChange(of: isRenaming) { _, renaming in
+            if renaming {
+                confirmingRemove = false
+                renameFocused = true
+            }
+        }
+        .onChange(of: revealed) { _, isRevealed in
+            if !isRevealed {
+                hovering = false
+                confirmingRemove = false
+            }
+        }
         .help(rowTooltip)
+        .accessibilityActions {
+            if !isSigningIn && !isRenaming {
+                Button("Rename", action: onBeginRename)
+                if needsSignIn { Button("Sign in", action: onSignIn) }
+                if canRemove {
+                    Button(account.isManaged ? "Remove" : "Unlink") {
+                        if account.isManaged {
+                            confirmingRemove = true
+                        } else {
+                            onRemove()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var needsSignIn: Bool {

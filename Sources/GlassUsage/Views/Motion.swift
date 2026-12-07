@@ -65,11 +65,14 @@ private struct SwapLine: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
+        let anim: Animation = reduceMotion
+            ? .easeOut(duration: 0.12)
+            : Motion.curve(shown, Motion.enter, delay: 0.08 + Motion.step * Double(line))
         content
             .opacity(shown ? 1 : 0)
             .offset(y: shown || reduceMotion ? 0 : -6)
             // Arriving lines wait for the leaving ones to clear.
-            .animation(Motion.curve(shown, Motion.enter, delay: 0.08 + Motion.step * Double(line)), value: shown)
+            .animation(anim, value: shown)
     }
 }
 
@@ -81,11 +84,14 @@ private struct Reveal: ViewModifier {
 
     func body(content: Content) -> some View {
         Revealing { shown in
+            let anim: Animation = reduceMotion
+                ? .easeOut(duration: 0.12)
+                : Motion.curve(shown, Motion.enter, delay: base + delay)
             content
                 .environment(\.revealDelay, base + delay)
                 .opacity(shown ? 1 : 0)
                 .offset(y: shown || reduceMotion ? 0 : -8)
-                .animation(Motion.curve(shown, Motion.enter, delay: base + delay), value: shown)
+                .animation(anim, value: shown)
         }
     }
 }
@@ -135,7 +141,7 @@ private struct EdgeFades: ViewModifier, Animatable {
     @ViewBuilder
     func body(content: Content) -> some View {
         if overflow <= 0 && offset <= 0 {
-            content
+            content.clipped()
         } else {
             content.mask {
                 HStack(spacing: 0) {

@@ -8,14 +8,23 @@ struct UsagePanelView: View {
     let onSizeChange: (CGSize) -> Void
     let onQuit: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     static let width: CGFloat = 360
     /// Paired with the window's own resize animation in GlassPanel.
     static let resize = Animation.easeInOut(duration: GlassPanel.resizeDuration)
+    /// Height occupied by the pinned header (28pt bar + 12pt top padding).
+    private static let headerHeight: CGFloat = 40
+
+    private var maxBodyHeight: CGFloat {
+        max(model.maxContentHeight - Self.headerHeight, 220)
+    }
 
     var body: some View {
         Group {
             if model.showingSettings {
                 SettingsView(store: store, updater: updater, menuBarHidden: model.menuBarItemHidden,
+                             maxBodyHeight: maxBodyHeight,
                              isModalOpen: $model.isModalOpen,
                              onBack: { model.showingSettings = false }, onQuit: onQuit)
             } else {
@@ -25,13 +34,10 @@ struct UsagePanelView: View {
         .transition(.opacity)
         .environment(\.panelRevealed, model.revealed)
         .environment(\.chartFill, store.settings.chartFill)
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 14)
         .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
         .font(.system(size: 13))
-        .animation(Self.resize, value: model.showingSettings)
+        .animation(reduceMotion ? nil : Self.resize, value: model.showingSettings)
         .onGeometryChange(for: CGSize.self, of: \.size) { onSizeChange($0) }
     }
 
@@ -40,39 +46,68 @@ struct UsagePanelView: View {
         // In the menu bar's order, so the provider it leads with heads the panel.
         let providers = settings.panelProviders
 
-        return VStack(alignment: .leading, spacing: 0) {
-            // Only the header's age readout and LimitsSection depend on the wall clock; pause completely while
-            // the panel is closed or showing Settings so zero timers fire in the background.
-            TimelineView(.animation(minimumInterval: 15, paused: !model.revealed || model.showingSettings)) { context in
-                let now = context.date
-                VStack(alignment: .leading, spacing: 0) {
-                    header(now: now, providers: providers, settings: settings)
-                    if providers.isEmpty {
-                        Text("Turn on a provider in Settings.")
-                            .font(.system(size: 12)).foregroundStyle(.tertiary)
-                            .frame(maxWidth: .infinity).padding(.vertical, 24)
-                            .reveal(after: Motion.step)
-                    } else {
-                        LimitsSection(store: store, providers: providers, now: now)
-                    }
-                }
-            }
-            .zIndex(1)
+        return TimelineView(.animation(minimumInterval: 30, paused: !model.revealed || model.showingSettings)) { context in
+            let now = context.date
+            VStack(alignment: .leading, spacing: 0) {
+                header(now: now, providers: providers, settings: settings)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .zIndex(2)
 
-            if !providers.isEmpty, settings.showSpend {
-                let summary = store.spendSummary(providers: providers, range: model.range, unit: settings.spendUnit)
-                SpendSection(summary: summary, range: $model.range, breakdown: $model.breakdown,
-                             style: settings.spendView, colors: settings.spendColors, lists: settings.shownSpendLists,
-                             isLoading: store.localReports.isEmpty)
-                    .environment(\.appSettings, settings)
-                    // The same gap as between providers, so every block sits the same distance apart.
-                    .padding(.top, 9)
-                    .reveal(after: Motion.step * Double(providers.count + 1))
-                    .transition(.opacity)
-                    .animation(Self.resize, value: model.range)
-                    .animation(Self.resize, value: model.breakdown)
+                AdaptiveScrollBody(maxHeight: maxBodyHeight) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if providers.isEmpty {
+                            emptyProvidersState
+                                .reveal(after: Motion.step)
+                        } else {
+                            LimitsSection(store: store, providers: providers, now: now) {
+                                model.showingSettings = true
+                            }
+                            .zIndex(1)
+                        }
+
+                        if !providers.isEmpty, settings.showSpend {
+                            let summary = store.spendSummary(providers: providers, range: model.range, unit: settings.spendUnit)
+                            SpendSection(summary: summary, range: $model.range, breakdown: $model.breakdown,
+                                         style: settings.spendView, colors: settings.spendColors, lists: settings.shownSpendLists,
+                                         isLoading: store.localReports.isEmpty)
+                                .environment(\.appSettings, settings)
+                                // The same gap as between providers, so every block sits the same distance apart.
+                                .padding(.top, 9)
+                                .reveal(after: Motion.step * Double(providers.count + 1))
+                                .transition(.opacity)
+                                .animation(reduceMotion ? nil : Self.resize, value: model.range)
+                                .animation(reduceMotion ? nil : Self.resize, value: model.breakdown)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
+                }
+                .zIndex(1)
             }
         }
+    }
+
+    private var emptyProvidersState: some View {
+        VStack(spacing: 10) {
+            Text("No providers enabled.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            Button {
+                model.showingSettings = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gearshape").font(.system(size: 10.5, weight: .medium))
+                    Text("Open Settings")
+                }
+                .padding(.horizontal, 10)
+                .chip(selected: true)
+            }
+            .buttonStyle(.plain)
+            .help("Choose which providers to track")
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
     }
 
     private func header(now: Date, providers: [ProviderID], settings: AppSettings) -> some View {
@@ -97,12 +132,12 @@ struct UsagePanelView: View {
             IconButton(symbol: "arrow.clockwise",
                        help: "Refresh (⌘R)" + (store.lastRefresh.map { ". Last refreshed \(Format.clock($0, now: now))" } ?? ""),
                        spinning: store.isRefreshing) {
-                Task { await store.refresh() }
+                Task { await store.refresh(force: true) }
             }
             .disabled(store.isRefreshing)
             IconButton(symbol: "dollarsign.circle", help: settings.showSpend ? "Hide token spend" : "Show token spend",
                        active: settings.showSpend) {
-                withAnimation(Self.resize) { settings.showSpend.toggle() }
+                withAnimation(reduceMotion ? nil : Self.resize) { settings.showSpend.toggle() }
             }
             IconButton(symbol: "gearshape", help: updater.availableVersion == nil ? "Settings (⌘,)" : "Settings (⌘,): update available") {
                 model.showingSettings = true
@@ -110,6 +145,7 @@ struct UsagePanelView: View {
             .overlay(alignment: .topTrailing) {
                 if updater.availableVersion != nil {
                     Circle().fill(Theme.good).frame(width: 6, height: 6).offset(x: -3, y: 3)
+                        .accessibilityHidden(true)
                 }
             }
         }
@@ -120,19 +156,56 @@ struct UsagePanelView: View {
     }
 }
 
+/// Keeps the panel snug to its content when it fits on screen, and switches seamlessly to vertical scrolling
+/// capped at `maxHeight` when content exceeds the visible display height — without resetting child view state.
+struct AdaptiveScrollBody<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    @State private var contentHeight: CGFloat = 0
+
+    var body: some View {
+        let needsScroll = contentHeight > maxHeight + 1
+        ScrollView(.vertical, showsIndicators: needsScroll) {
+            content()
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { height in
+                    if abs(contentHeight - height) > 0.5 {
+                        contentHeight = height
+                    }
+                }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDisabled(!needsScroll)
+        .scrollClipDisabled(!needsScroll)
+        .frame(height: contentHeight > 0 ? min(contentHeight, maxHeight) : nil)
+        .frame(maxHeight: maxHeight)
+        .overlay(alignment: .top) {
+            if needsScroll {
+                Rectangle().fill(Theme.hair).frame(height: 0.5)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
 // MARK: Limits
 
 struct LimitsSection: View {
     let store: UsageStore
     let providers: [ProviderID]
     let now: Date
+    let onOpenSettings: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(providers.enumerated()), id: \.element) { index, provider in
-                // The first provider's title sits in the panel header.
+                // The first provider's title sits in the panel header. Descending zIndex keeps each provider's
+                // unrolled WarningCard above the providers below it.
                 ProviderLimits(store: store, provider: provider, now: now, showsTitle: index > 0,
-                               preferredGroup: store.settings.panelGroup(for: provider))
+                               preferredGroup: store.settings.panelGroup(for: provider),
+                               onOpenSettings: onOpenSettings)
+                    .zIndex(Double(providers.count - index))
                     .reveal(after: Motion.step * Double(index + 1))
             }
         }
@@ -146,9 +219,12 @@ private struct ProviderLimits: View {
     let showsTitle: Bool
     /// The model group chosen in Settings; nil follows the group closest to its limit.
     let preferredGroup: String?
+    let onOpenSettings: () -> Void
 
     /// Model group the arrows stepped to; nil shows the same group as the menu bar.
     @State private var pickedGroup: String?
+    @Environment(\.panelRevealed) private var revealed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let accounts = store.settings.accounts(for: provider)
@@ -170,7 +246,7 @@ private struct ProviderLimits: View {
                     if let snapshot, let group {
                         // Labels and rings fade over together, at the picker's own pace.
                         GroupPicker(groups: snapshot.groups, selected: group) { picked in
-                            withAnimation(.easeOut(duration: 0.15)) { pickedGroup = picked }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { pickedGroup = picked }
                         }
                     }
                 }
@@ -191,11 +267,39 @@ private struct ProviderLimits: View {
             }
             // With a reading on screen the error waits behind the title's warning glyph; without one it's all there is.
             if snapshot == nil, !store.signingInAccountIDs.contains(active.id), let error = state.error {
-                Text("⚠︎ \(error.isNotConnected ? signInHint(for: active) : error.errorDescription ?? "")")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .padding(.top, 3)
+                let message = error.isNotConnected ? signInHint(for: active) : (error.errorDescription ?? "")
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("⚠︎ \(message)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .help(message)
+                    if error.isNotConnected {
+                        Spacer(minLength: 4)
+                        if active.isManaged {
+                            Button("Sign in") { store.startSignIn(for: active) }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fill2))
+                                .pointingHand()
+                                .fixedSize()
+                        } else {
+                            Button("Settings", action: onOpenSettings)
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fill1))
+                                .pointingHand()
+                                .fixedSize()
+                        }
+                    }
+                }
+                .padding(.top, 3)
             }
 
             // Secondary accounts collapse into compact clickable radio rows right below the active rings.
@@ -207,7 +311,7 @@ private struct ProviderLimits: View {
                                         isSigningIn: store.signingInAccountIDs.contains(account.id),
                                         preferredGroup: preferredGroup,
                                         now: now) {
-                            withAnimation(UsagePanelView.resize) {
+                            withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
                                 pickedGroup = nil
                                 store.settings.setActiveAccount(account.id, for: provider)
                             }
@@ -219,10 +323,13 @@ private struct ProviderLimits: View {
         }
         .padding(.top, showsTitle ? 9 : 6)
         .padding(.bottom, 8)
+        .onChange(of: revealed) { _, isRevealed in
+            if !isRevealed { pickedGroup = nil }
+        }
     }
 
     private func signInHint(for account: ProviderAccount) -> String {
-        if account.isManaged { return "Not signed in. Open Settings to sign in to \(account.displayLabel)." }
+        if account.isManaged { return "Not signed in to \(account.displayLabel)." }
         return provider.signInHint
     }
 
@@ -243,6 +350,7 @@ private struct AccountStripRow: View {
     let onSelect: () -> Void
 
     @State private var hovering = false
+    @Environment(\.panelRevealed) private var revealed
 
     var body: some View {
         let snapshot = state.snapshot?.current(at: now)
@@ -308,6 +416,7 @@ private struct AccountStripRow: View {
         .buttonStyle(.plain)
         .pointingHand()
         .onHover { hovering = $0 }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovering = false } }
         .help(tooltip(snapshot: snapshot, windows: windows))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText(windows: windows))
@@ -381,7 +490,11 @@ private struct ProviderTitle: View {
     let now: Date
 
     @State private var hovering = false
+    @State private var pinned = false
+    @Environment(\.panelRevealed) private var revealed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showingWarning: Bool { hovering || pinned }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -406,26 +519,43 @@ private struct ProviderTitle: View {
                     .fixedSize()
             }
             if let error = state.error, state.snapshot != nil {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.warning)
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-                    .onHover { hovering = $0 }
-                    .onDisappear { hovering = false }
-                    .accessibilityLabel("Warning: \(error.errorDescription ?? "")")
+                Button {
+                    pinned.toggle()
+                } label: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.warning)
+                        .frame(width: 18, height: 18)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(pinned ? Theme.fill2 : .clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+                .onHover { hovering = $0 }
+                .onDisappear {
+                    hovering = false
+                    pinned = false
+                }
+                .accessibilityLabel("Warning: \(error.errorDescription ?? "")")
+                .accessibilityHint(pinned ? "Hide error details" : "Pin error details")
             }
         }
         // Rolls down over the rings from under the title, which starts at the panel's leading edge.
         .overlay(alignment: .topLeading) {
-            if hovering, let error = state.error, let snapshot = state.snapshot {
+            if showingWarning, let error = state.error, let snapshot = state.snapshot {
                 WarningCard(message: error.errorDescription ?? "",
                             detail: "Showing the reading from \(Format.ago(snapshot.fetchedAt, now: now)).")
                     .offset(y: 24)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.92, anchor: .top).combined(with: .opacity))
             }
         }
-        .animation(Motion.curve(hovering, Motion.enter, delay: 0), value: hovering)
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : Motion.curve(showingWarning, Motion.enter, delay: 0), value: showingWarning)
+        .onChange(of: revealed) { _, isRevealed in
+            if !isRevealed {
+                hovering = false
+                pinned = false
+            }
+        }
     }
 }
 
@@ -448,7 +578,7 @@ private struct WarningCard: View {
                 .fill(Color(nsColor: .controlBackgroundColor).opacity(0.97))
                 .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
         }
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.warning.opacity(0.35), lineWidth: 0.5))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.warning.opacity(0.45), lineWidth: 0.5))
         .allowsHitTesting(false)
     }
 }
@@ -508,6 +638,7 @@ private struct LimitRing: View {
     /// Counts hovers, each redrawing the pace arc out from the fill.
     @State private var paceDraws = 0
     @Environment(\.revealDelay) private var base
+    @Environment(\.panelRevealed) private var revealed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chartFill) private var fill
 
@@ -516,6 +647,9 @@ private struct LimitRing: View {
             .onHover { inside in
                 hovering = inside
                 if inside, !reduceMotion { paceDraws += 1 }
+            }
+            .onChange(of: revealed) { _, isRevealed in
+                if !isRevealed { hovering = false }
             }
     }
 
@@ -549,10 +683,10 @@ private struct LimitRing: View {
                     MoveKeyframe(0)
                     LinearKeyframe(1, duration: Motion.drawDuration, timingCurve: Motion.drawCurve)
                 }
-                .animation(.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.4), value: window.fraction)
-                .animation(.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.4), value: ghost)
+                .animation(reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.4), value: window.fraction)
+                .animation(reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.2, 1, duration: 0.4), value: ghost)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: warmth)
-                .animation(Motion.curve(swept, Motion.draw, delay: base + delay), value: swept)
+                .animation(reduceMotion ? nil : Motion.curve(swept, Motion.draw, delay: base + delay), value: swept)
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text("\(Int(window.percent.rounded()))")
                         .font(.system(size: 18, weight: .semibold))
@@ -628,8 +762,8 @@ private struct LimitRing: View {
         case .early: ("at this pace", "—", "too early to tell", "too early")
         case .onPace(let projected): ("at this pace", "~\(Format.percent(projected * 100))", "when it resets", "by reset")
         case .runsOut(let emptyAt, _):
-            (emptyAt > now ? "runs out in" : "runs out", Format.until(emptyAt, now: now), Format.hour(emptyAt, now: now),
-             emptyAt.formatted(.dateTime.month(.abbreviated).day()))
+            (emptyAt > now ? "runs out in" : "runs out", Format.until(emptyAt, now: now),
+             Format.hour(emptyAt, now: now), Format.hour(emptyAt, now: now, compact: true))
         }
         return VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -690,18 +824,20 @@ private struct SolidRing: View, Animatable {
                             style: StrokeStyle(lineWidth: 7, lineCap: ghostRoundCap ? .round : .butt))
                     .rotationEffect(.degrees(-90))
             }
-            if paceHot {
-                let stops = Theme.Band.gradientStops(from: startBand, to: endBand, fraction: max(fill, target),
-                                                     power: Theme.Band.tipPower(warmth: warmth))
-                Circle()
-                    .trim(from: 0, to: max(fill, 0.01))
-                    .stroke(AngularGradient(stops: stops, center: .center), style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            } else {
-                Circle()
-                    .trim(from: 0, to: max(fill, 0.01))
-                    .stroke(startBand.color, style: StrokeStyle(lineWidth: 7, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+            if fill > 0.001 {
+                if paceHot {
+                    let stops = Theme.Band.gradientStops(from: startBand, to: endBand, fraction: max(fill, target),
+                                                         power: Theme.Band.tipPower(warmth: warmth))
+                    Circle()
+                        .trim(from: 0, to: max(fill, 0.01))
+                        .stroke(AngularGradient(stops: stops, center: .center), style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                } else {
+                    Circle()
+                        .trim(from: 0, to: max(fill, 0.01))
+                        .stroke(startBand.color, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
             }
         }
     }

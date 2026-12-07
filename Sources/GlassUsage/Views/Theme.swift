@@ -4,24 +4,24 @@ import SwiftUI
 /// TokenHell-style tokens: flat ink on the glass, hairline dividers, a fixed categorical
 /// palette for identities and four status bands for limits.
 enum Theme {
-    // Ink and surfaces, as opacities of the label color so they follow light/dark and the glass tint.
-    static let hair = Color.primary.opacity(0.09)
-    static let fill1 = Color.primary.opacity(0.05)
-    static let fill2 = Color.primary.opacity(0.10)
-    static let track = Color.primary.opacity(0.10)
+    // Ink and surfaces, as opacities of the label color so they follow light/dark, glass tint,
+    // Increase Contrast, and Reduce Transparency.
+    static let hair = adaptiveInk(normal: 0.09, highContrast: 0.22, opaque: 0.14)
+    static let fill1 = adaptiveInk(normal: 0.05, highContrast: 0.09, opaque: 0.08)
+    static let fill2 = adaptiveInk(normal: 0.10, highContrast: 0.16, opaque: 0.14)
+    static let track = adaptiveInk(normal: 0.10, highContrast: 0.18, opaque: 0.14)
+    static let cardBorder = adaptiveInk(normal: 0, highContrast: 0.24, opaque: 0.08)
 
     // Categorical palette (light, dark).
     static let s1 = dynamic(0x2A78D6, 0x3987E5)  // blue
     static let s2 = dynamic(0xEB6834, 0xD95926)  // orange
     static let s3 = dynamic(0x1BAF7A, 0x199E70)  // green
-    static let s4 = dynamic(0xEDA100, 0xC98500)  // amber
-    static let accent = dynamic(0xEB6834, 0xEB6834)
 
-    // Status bands.
-    static let good = dynamic(0x0CA30C, 0x0CA30C)
-    static let warning = dynamic(0xFAB219, 0xFAB219)
-    static let serious = dynamic(0xE26F3A, 0xEC835A)
-    static let critical = dynamic(0xD03B3B, 0xE66767)
+    // Status bands (deeper in light mode so text and glyphs remain legible on bright Liquid Glass).
+    static let good = dynamic(0x0A8A0A, 0x0CA30C)
+    static let warning = dynamic(0xB87300, 0xFAB219)
+    static let serious = dynamic(0xD9612A, 0xEC835A)
+    static let critical = dynamic(0xC93434, 0xE66767)
 
     /// Identity color per provider in a color theme, for chart stacks, the spend bar and list bars (graphite is
     /// drawn by `SpendPalette`). Each theme has a light and a dark color per provider, deeper on light glass so
@@ -143,6 +143,23 @@ enum Theme {
         }
     }
 
+    private static func adaptiveInk(normal: CGFloat, highContrast: CGFloat, opaque: CGFloat) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isHighContrast = appearance.name == .accessibilityHighContrastAqua
+                || appearance.name == .accessibilityHighContrastDarkAqua
+                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let alpha: CGFloat = if isHighContrast {
+                highContrast
+            } else if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                opaque
+            } else {
+                normal
+            }
+            guard alpha > 0 else { return .clear }
+            return NSColor.labelColor.withAlphaComponent(alpha)
+        })
+    }
+
     private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(nsColor: dynamicNS(light, dark))
     }
@@ -166,6 +183,7 @@ struct Dot: View {
 
     var body: some View {
         Circle().fill(color).frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
@@ -178,12 +196,14 @@ struct IconButton: View {
     let action: () -> Void
 
     @State private var hovering = false
+    @Environment(\.panelRevealed) private var revealed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .medium))
-                .symbolEffect(.rotate, options: .repeat(.continuous), isActive: spinning)
+                .symbolEffect(.rotate, options: .repeat(.continuous), isActive: spinning && !reduceMotion)
                 .frame(width: 26, height: 26)
                 .background(RoundedRectangle(cornerRadius: 7).fill(active ? Theme.fill2 : hovering ? Theme.fill2 : .clear))
                 .contentShape(RoundedRectangle(cornerRadius: 7))
@@ -192,6 +212,7 @@ struct IconButton: View {
         .pointingHand()
         .foregroundStyle(active || hovering ? .primary : .secondary)
         .onHover { hovering = $0 }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovering = false } }
         .help(help)
         .accessibilityLabel(help)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -204,6 +225,8 @@ struct PillPicker<Value: Hashable, Icon: View>: View {
     let options: [(value: Value, label: String)]
     @Binding var selection: Value
     let icon: (Value) -> Icon
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(options: [(value: Value, label: String)], selection: Binding<Value>, @ViewBuilder icon: @escaping (Value) -> Icon) {
         self.options = options
@@ -240,7 +263,7 @@ struct PillPicker<Value: Hashable, Icon: View>: View {
         }
         .padding(2)
         .background(RoundedRectangle(cornerRadius: 9).fill(Theme.fill1))
-        .animation(.easeOut(duration: 0.15), value: selection)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: selection)
     }
 }
 
@@ -259,6 +282,8 @@ struct CycleArrows<Value: Equatable>: View {
     let noun: String
     let select: (Value) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: 2) {
             ArrowButton(symbol: "chevron.left", help: "Previous \(noun)") { step(-1) }
@@ -271,7 +296,7 @@ struct CycleArrows<Value: Equatable>: View {
             .font(.system(size: 11.5, weight: .medium))
             .lineLimit(1)
             .padding(.horizontal, 4)
-            .animation(.easeOut(duration: 0.15), value: options.firstIndex { $0.value == selection })
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: options.firstIndex { $0.value == selection })
             ArrowButton(symbol: "chevron.right", help: "Next \(noun)") { step(1) }
         }
         .accessibilityElement(children: .contain)
@@ -290,6 +315,7 @@ private struct ArrowButton: View {
     let action: () -> Void
 
     @State private var hovering = false
+    @Environment(\.panelRevealed) private var revealed
 
     var body: some View {
         Button(action: action) {
@@ -303,6 +329,7 @@ private struct ArrowButton: View {
         .pointingHand()
         .foregroundStyle(hovering ? .primary : .secondary)
         .onHover { hovering = $0 }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovering = false } }
         .help(help)
         .accessibilityLabel(help)
     }

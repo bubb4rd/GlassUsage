@@ -2,134 +2,151 @@ import AppKit
 import SwiftUI
 
 /// Settings grouped by what they change: which limits are tracked, the menu bar item, the spend block, and
-/// the app itself. Version, updates, privacy and Quit live in the header.
+/// the app itself. Version, updates, privacy and Quit stay pinned in the header.
 struct SettingsView: View {
     let store: UsageStore
     let updater: Updater
     /// macOS isn't showing the menu bar item, which the ring editor warns about.
     let menuBarHidden: Bool
+    let maxBodyHeight: CGFloat
     @Binding var isModalOpen: Bool
     let onBack: () -> Void
     let onQuit: () -> Void
 
-    @State private var autoUpdates = false
     @State private var showingPrivacy = false
-    /// The ring, or with several icons the icon, the menu bar editor is changing; nil while it's closed.
-    @State var ringSelection: RingSelection?
-    @State var addingAccount = false
-    @State var addProvider: ProviderID = .claude
-    @State var newAccountLabel = ""
-    @State var renamingAccountID: String?
-    @State var renameDraft = ""
-    @State var discoveredProfiles: [ProfileDiscovery.Candidate] = []
 
     var body: some View {
         @Bindable var settings = store.settings
+        @Bindable var updater = updater
 
         VStack(alignment: .leading, spacing: 0) {
-            header.reveal(after: 0)
+            header
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .reveal(after: 0)
 
-            VStack(alignment: .leading, spacing: 12) {
-                section("Limits") {
-                    FlowLayout { ForEach(ProviderID.allCases) { trackChip($0) } }
-                        .padding(8)
-                    divider
-                    accountsBlock
-                    divider
-                    row("Limit alerts") { alertsControl }
-                        .help("Notify when a tracked limit reaches this level, and again when it resets")
-                        .task {
-                            if settings.limitAlert != .off { await store.alerts.refreshPermission() }
-                        }
-                    ForEach(groupedProviders) { provider in
-                        divider
-                        row("\(provider.displayName) models") { groupControl(provider) }
-                    }
-                }
-                .reveal(after: Motion.step)
-
-                section("Menu bar") {
-                    menuBarRings
-                    divider
-                    row("Open on hover") { Toggle("Open on hover", isOn: $settings.openOnHover).pointingHand() }
-                }
-                .reveal(after: Motion.step * 2)
-
-                section("Spend") {
-                    row("Show") {
-                        PillPicker(options: SpendUnit.allCases.map { ($0, $0.label) }, selection: $settings.spendUnit) {
-                            Image(systemName: $0.symbol).font(.system(size: 9.5, weight: .semibold))
+            AdaptiveScrollBody(maxHeight: maxBodyHeight) {
+                VStack(alignment: .leading, spacing: 12) {
+                    SettingsSection("Limits") {
+                        FlowLayout { ForEach(ProviderID.allCases) { trackChip($0) } }
+                            .padding(8)
+                        SettingsDivider()
+                        AccountsSection(store: store, isModalOpen: $isModalOpen)
+                        SettingsDivider()
+                        SettingsRow("Limit alerts") { alertsControl }
+                            .help("Notify when a tracked limit reaches this level, and again when it resets")
+                            .task {
+                                if settings.limitAlert != .off { await store.alerts.refreshPermission() }
+                            }
+                        ForEach(groupedProviders) { provider in
+                            SettingsDivider()
+                            SettingsRow("\(provider.displayName) models") { groupControl(provider) }
                         }
                     }
-                    .help("What the spend block leads with and ranks by: dollars at API list prices, or tokens")
-                    divider
-                    row("Chart") {
-                        PillPicker(options: SpendView.allCases.map { ($0, $0.label) }, selection: $settings.spendView) {
-                            Image(systemName: $0.symbol).font(.system(size: 9.5))
-                        }
-                    }
-                    divider
-                    row("Colors") {
-                        menuPicker(SpendColors.allCases.map { ($0, $0.label) }, selection: $settings.spendColors,
-                                   help: "How the spend charts tell providers apart: gray steps or a color palette",
-                                   menuImage: swatchImage) { swatch($0) }
-                    }
-                    divider
-                    row("Fill") {
-                        PillPicker(options: ChartFill.allCases.map { ($0, $0.label) }, selection: $settings.chartFill)
-                    }
-                    .help("Solid fills, or a dot-matrix dither on the limit rings, spend bar, day chart and list bars")
-                    divider
-                    row("Lists") {
-                        HStack(spacing: 5) { ForEach(SpendBreakdown.allCases, id: \.self) { listChip($0) } }
-                    }
-                    divider
-                    row("Projects in Documents & Desktop") {
-                        Toggle("Projects in Documents & Desktop", isOn: $settings.readProtectedFolders)
-                            .pointingHand()
-                    }
-                    .help("Read project folders in Documents, Desktop, Downloads, iCloud Drive, cloud storage and external drives: for their logos, and to count a subfolder or worktree toward its repository. macOS asks for access first.")
-                }
-                .reveal(after: Motion.step * 3)
+                    .reveal(after: Motion.step)
 
-                section("General") {
-                    row("Refresh every") {
-                        menuPicker(AppSettings.refreshChoices.map { ($0, "\($0) min") }, selection: Binding(
-                            get: { settings.refreshMinutes },
-                            set: { settings.refreshMinutes = $0; store.start() }),
-                                   help: "How often limits are fetched")
-                    }
-                    divider
-                    row("Launch at login") { Toggle("Launch at login", isOn: $settings.launchAtLogin).pointingHand() }
-                    if updater.isAvailable {
-                        divider
-                        row("Update automatically") {
-                            Toggle("Update automatically", isOn: $autoUpdates)
+                    SettingsSection("Menu bar") {
+                        MenuBarSection(store: store, menuBarHidden: menuBarHidden)
+                        SettingsDivider()
+                        SettingsRow("Open on hover") {
+                            Toggle("Open on hover", isOn: $settings.openOnHover)
+                                .labelsHidden()
                                 .pointingHand()
-                                .onChange(of: autoUpdates) { _, value in updater.automaticallyChecks = value }
                         }
                     }
+                    .reveal(after: Motion.step * 2)
+
+                    SettingsSection("Spend") {
+                        SettingsRow("Show") {
+                            PillPicker(options: SpendUnit.allCases.map { ($0, $0.label) }, selection: $settings.spendUnit) {
+                                Image(systemName: $0.symbol).font(.system(size: 9.5, weight: .semibold))
+                            }
+                        }
+                        .help("What the spend block leads with and ranks by: dollars at API list prices, or tokens")
+                        SettingsDivider()
+                        SettingsRow("Chart") {
+                            PillPicker(options: SpendView.allCases.map { ($0, $0.label) }, selection: $settings.spendView) {
+                                Image(systemName: $0.symbol).font(.system(size: 9.5))
+                            }
+                        }
+                        SettingsDivider()
+                        SettingsRow("Colors") {
+                            SettingsMenuPicker(
+                                SpendColors.allCases.map { ($0, $0.label) },
+                                selection: $settings.spendColors,
+                                label: "Colors",
+                                help: "How the spend charts tell providers apart: gray steps or a color palette",
+                                menuImage: swatchImage
+                            ) { swatch($0) }
+                        }
+                        SettingsDivider()
+                        SettingsRow("Fill") {
+                            PillPicker(options: ChartFill.allCases.map { ($0, $0.label) }, selection: $settings.chartFill)
+                        }
+                        .help("Solid fills, or a dot-matrix dither on the limit rings, spend bar, day chart and list bars")
+                        SettingsDivider()
+                        SettingsRow("Lists") {
+                            HStack(spacing: 5) { ForEach(SpendBreakdown.allCases, id: \.self) { listChip($0) } }
+                        }
+                        SettingsDivider()
+                        SettingsRow("Projects in Documents & Desktop") {
+                            Toggle("Projects in Documents & Desktop", isOn: $settings.readProtectedFolders)
+                                .labelsHidden()
+                                .pointingHand()
+                        }
+                        .help("Read project folders in Documents, Desktop, Downloads, iCloud Drive, cloud storage and external drives: for their logos, and to count a subfolder or worktree toward its repository. macOS asks for access first.")
+                    }
+                    .reveal(after: Motion.step * 3)
+
+                    SettingsSection("General") {
+                        SettingsRow("Refresh every") {
+                            SettingsMenuPicker(
+                                AppSettings.refreshChoices.map { ($0, "\($0) min") },
+                                selection: Binding(
+                                    get: { settings.refreshMinutes },
+                                    set: { settings.refreshMinutes = $0; store.start() }),
+                                label: "Refresh interval",
+                                help: "How often limits are fetched")
+                        }
+                        SettingsDivider()
+                        SettingsRow("Launch at login") {
+                            Toggle("Launch at login", isOn: $settings.launchAtLogin)
+                                .labelsHidden()
+                                .pointingHand()
+                        }
+                        if updater.isAvailable {
+                            SettingsDivider()
+                            SettingsRow("Update automatically") {
+                                Toggle("Update automatically", isOn: $updater.automaticallyChecks)
+                                    .labelsHidden()
+                                    .pointingHand()
+                            }
+                        }
+                    }
+                    .reveal(after: Motion.step * 4)
                 }
-                .reveal(after: Motion.step * 4)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
             }
-            .padding(.top, 10)
         }
         .toggleStyle(.switch)
         .controlSize(.mini)
         .tint(Theme.good)
-        .labelsHidden()
-        .onAppear { autoUpdates = updater.automaticallyChecks }
     }
 
     private var header: some View {
         HStack(spacing: 6) {
             IconButton(symbol: "chevron.left", help: "Back", action: onBack)
-            Text("Settings").font(.system(size: 15, weight: .semibold))
+            Text("Settings")
+                .font(.system(size: 15, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
             Spacer()
             Text(Updater.versionString)
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
                 .help("GlassUsage \(Updater.versionString)")
+                .accessibilityLabel("Version \(Updater.versionString)")
             if let version = updater.availableVersion {
                 Button { updater.checkForUpdates() } label: {
                     HStack(spacing: 4) {
@@ -146,6 +163,7 @@ struct SettingsView: View {
                 .buttonStyle(.plain)
                 .pointingHand()
                 .help("GlassUsage \(version) is available")
+                .accessibilityLabel("Update to GlassUsage \(version)")
             } else if updater.isAvailable {
                 IconButton(symbol: "arrow.down.circle", help: "Check for updates") { updater.checkForUpdates() }
             }
@@ -199,52 +217,17 @@ struct SettingsView: View {
                 .help("Notifications are off for GlassUsage. Click to allow them in System Settings.")
                 .accessibilityLabel("Allow notifications in System Settings")
             }
-            menuPicker(LimitAlertLevel.allCases.map { ($0, $0.label) }, selection: Binding(
-                get: { settings.limitAlert },
-                set: { level in
-                    settings.limitAlert = level
-                    if level != .off { Task { await store.alerts.requestPermission() } }
-                }), help: "Limit alerts")
+            SettingsMenuPicker(
+                LimitAlertLevel.allCases.map { ($0, $0.label) },
+                selection: Binding(
+                    get: { settings.limitAlert },
+                    set: { level in
+                        settings.limitAlert = level
+                        if level != .off { Task { await store.alerts.requestPermission() } }
+                    }),
+                label: "Limit alerts",
+                help: "Notify when a tracked limit reaches this level")
         }
-    }
-
-    /// A compact value that opens a menu of `options`: for settings set once and rarely revisited. The menu is
-    /// AppKit's: SwiftUI's `Menu` shows its items disabled in this non-activating panel, so nothing could be picked.
-    func menuPicker<Value: Hashable>(_ options: [(value: Value, label: String)], selection: Binding<Value>,
-                                     help: String) -> some View {
-        menuPicker(options, selection: selection, help: help, menuImage: { _ in nil }) { _ in EmptyView() }
-    }
-
-    /// `menuPicker` with a picture of each option: `icon` in front of the chosen one's label, `menuImage` beside
-    /// each item in the menu.
-    func menuPicker<Value: Hashable, Icon: View>(_ options: [(value: Value, label: String)], selection: Binding<Value>,
-                                                 help: String, menuImage: @escaping (Value) -> NSImage?,
-                                                 @ViewBuilder icon: (Value) -> Icon) -> some View {
-        let selected = options.firstIndex { $0.value == selection.wrappedValue }
-        return Button {
-            OptionMenu.popUp(options.map { ($0.label, menuImage($0.value)) }, selected: selected) {
-                selection.wrappedValue = options[$0].value
-            }
-        } label: {
-            HStack(spacing: 5) {
-                icon(selection.wrappedValue)
-                Text(selected.map { options[$0].label } ?? "")
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.system(size: 11.5, weight: .medium))
-            .padding(.leading, 9)
-            .padding(.trailing, 7)
-            .frame(height: 24)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.fill2))
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-        .pointingHand()
-        .fixedSize()
-        .help(help)
-        .accessibilityLabel(help)
-        .accessibilityValue(selected.map { options[$0].label } ?? "")
     }
 
     /// The four providers as stripes in `colors`, so each option shows its palette; graphite's gray steps are
@@ -313,6 +296,7 @@ struct SettingsView: View {
         .help(error.map { $0.isNotConnected ? provider.signInHint : $0.errorDescription ?? "" }
             ?? (on ? "Stop tracking \(provider.displayName)" : "Track \(provider.displayName) limits"))
         .accessibilityLabel("Track \(provider.displayName)")
+        .accessibilityValue(error.map { $0.isNotConnected ? "Not signed in" : "Unreachable" } ?? (on ? "On" : "Off"))
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
@@ -346,29 +330,59 @@ struct SettingsView: View {
         let settings = store.settings
         let groups = store.state(for: provider).snapshot?.groups ?? []
         let options: [(value: String?, label: String)] = [(nil, "Closest to limit")] + groups.map { ($0, $0) }
-        return menuPicker(options, selection: Binding(
-            get: { settings.panelGroup(for: provider).flatMap { groups.contains($0) ? $0 : nil } },
-            set: { settings.setPanelGroup($0, for: provider) }),
-                          help: "The \(provider.displayName) model group the panel opens on")
+        return SettingsMenuPicker(
+            options,
+            selection: Binding(
+                get: { settings.panelGroup(for: provider).flatMap { groups.contains($0) ? $0 : nil } },
+                set: { settings.setPanelGroup($0, for: provider) }),
+            label: "\(provider.displayName) models",
+            help: "The \(provider.displayName) model group the panel opens on")
+    }
+}
+
+// MARK: Shared Settings Building Blocks
+
+/// A titled card of rows; areas of the app each get one.
+struct SettingsSection<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
     }
 
-    /// A titled card of rows; areas of the app each get one.
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.tertiary)
                 .padding(.leading, 12)
+                .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) { content() }
                 .background(RoundedRectangle(cornerRadius: 10).fill(Theme.fill1))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.cardBorder, lineWidth: 0.5))
         }
     }
+}
 
-    var divider: some View {
+struct SettingsDivider: View {
+    var body: some View {
         Rectangle().fill(Theme.hair).frame(height: 0.5).padding(.leading, 12)
+            .accessibilityHidden(true)
+    }
+}
+
+struct SettingsRow<Control: View>: View {
+    let label: String
+    @ViewBuilder let control: () -> Control
+
+    init(_ label: String, @ViewBuilder control: @escaping () -> Control) {
+        self.label = label
+        self.control = control
     }
 
-    func row<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+    var body: some View {
         HStack {
             Text(label)
             Spacer()
@@ -376,6 +390,92 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 32)
+    }
+}
+
+/// A compact value that opens a menu of `options`: for settings set once and rarely revisited. The menu is
+/// AppKit's: SwiftUI's `Menu` shows its items disabled in this non-activating panel, so nothing could be picked.
+/// Anchors to the button's view frame so keyboard and VoiceOver activation open the menu right at the control.
+struct SettingsMenuPicker<Value: Hashable, Icon: View>: View {
+    let options: [(value: Value, label: String)]
+    @Binding var selection: Value
+    let label: String
+    let help: String
+    let menuImage: (Value) -> NSImage?
+    @ViewBuilder let icon: (Value) -> Icon
+
+    @State private var anchorBox = AnchorBox()
+    @State private var hovering = false
+    @Environment(\.panelRevealed) private var revealed
+
+    init(_ options: [(value: Value, label: String)], selection: Binding<Value>, label: String, help: String,
+         menuImage: @escaping (Value) -> NSImage? = { _ in nil }, @ViewBuilder icon: @escaping (Value) -> Icon) {
+        self.options = options
+        _selection = selection
+        self.label = label
+        self.help = help
+        self.menuImage = menuImage
+        self.icon = icon
+    }
+
+    var body: some View {
+        let selected = options.firstIndex { $0.value == selection }
+        let selectedLabel = selected.map { options[$0].label } ?? ""
+        Button {
+            OptionMenu.popUp(
+                options.map { ($0.label, menuImage($0.value)) },
+                selected: selected,
+                anchor: anchorBox.view
+            ) { selection = options[$0].value }
+        } label: {
+            HStack(spacing: 5) {
+                icon(selection)
+                Text(selectedLabel)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .padding(.leading, 9)
+            .padding(.trailing, 7)
+            .frame(height: 24)
+            .background {
+                RoundedRectangle(cornerRadius: 8).fill(Theme.fill2)
+                if hovering {
+                    RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                }
+            }
+            .background(MenuAnchorView(box: anchorBox))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .pointingHand()
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovering = false } }
+        .help(help)
+        .accessibilityLabel(label)
+        .accessibilityValue(selectedLabel)
+        .accessibilityHint(help == label ? "" : help)
+    }
+
+    private final class AnchorBox {
+        weak var view: NSView?
+    }
+
+    private struct MenuAnchorView: NSViewRepresentable {
+        let box: AnchorBox
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            box.view = view
+            return view
+        }
+        func updateNSView(_ nsView: NSView, context: Context) { box.view = nsView }
+    }
+}
+
+extension SettingsMenuPicker where Icon == EmptyView {
+    init(_ options: [(value: Value, label: String)], selection: Binding<Value>, label: String, help: String) {
+        self.init(options, selection: selection, label: label, help: help, menuImage: { _ in nil }) { _ in EmptyView() }
     }
 }
 
@@ -390,9 +490,9 @@ extension View {
             .background {
                 if selected {
                     shape.fill(Theme.fill2)
-                    if outlined { shape.strokeBorder(Color.primary.opacity(0.3), lineWidth: 1) }
+                    if outlined { shape.strokeBorder(Color.primary.opacity(0.32), lineWidth: 1) }
                 } else {
-                    shape.strokeBorder(Theme.fill2, lineWidth: 0.5)
+                    shape.strokeBorder(Theme.fill2, lineWidth: 0.75)
                 }
             }
             .contentShape(shape)
@@ -454,10 +554,11 @@ struct FlowLayout: Layout {
     }
 }
 
-/// The settings dropdowns' menu, popped up under the pointer with the current choice beneath it, as a pop-up
-/// button opens.
+/// The settings dropdowns' menu, anchored to the control view when available (so keyboard and VoiceOver
+/// activation open right at the button) or falling back to the pointer position.
 private enum OptionMenu {
-    static func popUp(_ items: [(label: String, image: NSImage?)], selected: Int?, choose: @escaping (Int) -> Void) {
+    static func popUp(_ items: [(label: String, image: NSImage?)], selected: Int?, anchor: NSView?,
+                      choose: @escaping (Int) -> Void) {
         let handler = Handler(choose: choose)
         let menu = NSMenu()
         for (index, option) in items.enumerated() {
@@ -468,9 +569,15 @@ private enum OptionMenu {
             item.state = index == selected ? .on : .off
             menu.addItem(item)
         }
+        let positioned = selected.flatMap { menu.item(at: $0) }
         // Runs the menu until it closes; the items only hold the handler weakly.
         withExtendedLifetime(handler) {
-            _ = menu.popUp(positioning: selected.flatMap { menu.item(at: $0) }, at: NSEvent.mouseLocation, in: nil)
+            if let anchor, anchor.window != nil {
+                let origin = NSPoint(x: 0, y: anchor.isFlipped ? anchor.bounds.height : 0)
+                _ = menu.popUp(positioning: positioned, at: origin, in: anchor)
+            } else {
+                _ = menu.popUp(positioning: positioned, at: NSEvent.mouseLocation, in: nil)
+            }
         }
     }
 

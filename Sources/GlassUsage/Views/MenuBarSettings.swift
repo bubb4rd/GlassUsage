@@ -10,9 +10,17 @@ struct RingSelection: Equatable {
 /// Settings' menu bar rings: presets drawn as the menu bar would show them, then the layout's rings (or icons).
 /// Clicking one opens its provider, window, model group and percentage below; clicking it again closes them, so
 /// the section stays short until something is being changed. Edits show in the menu bar at once.
-extension SettingsView {
-    @ViewBuilder
-    var menuBarRings: some View {
+struct MenuBarSection: View {
+    let store: UsageStore
+    let menuBarHidden: Bool
+
+    /// The ring, or with several icons the icon, the menu bar editor is changing; nil while it's closed.
+    @State private var ringSelection: RingSelection?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         let tracked = store.settings.enabledProviders
         if tracked.isEmpty {
             Text("Turn on a provider")
@@ -22,40 +30,58 @@ extension SettingsView {
                 .padding(12)
         } else {
             ringTiles(tracked: tracked)
-            divider
+            SettingsDivider()
             ringButtons(tracked: tracked)
             if menuBarHidden {
-                Label("Your menu bar is too full to show this. Try fewer icons or turn percentages off.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .symbolRenderingMode(.multicolor)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                    .transition(.opacity)
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.warning)
+                        .padding(.top, 1)
+                    Text("Your menu bar is too full to show this. Try fewer icons or turn percentages off.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                .transition(.opacity)
+                .accessibilityElement(children: .combine)
             }
             if let picked = selection(in: store.settings.menuBarLayout) {
-                ringInspector(tracked: tracked, icon: picked.icon, slot: picked.slot)
+                ringInspector(tracked: tracked, icon: picked.icon, slot: picked.slot, showsSlotPicker: picked.isMixed)
             }
         }
     }
 
-    /// The selection fitted to `layout`: with one icon a ring of it, with several an icon (no slot). Nil while
-    /// nothing is being edited.
-    private func selection(in layout: MenuBarLayout) -> (icon: Int, slot: RingSlot?)? {
-        guard let ringSelection else { return nil }
-        guard layout.icons.count == 1 else { return (min(ringSelection.icon, layout.icons.count - 1), nil) }
-        return (0, layout.icons[0].inner == nil ? .outer : ringSelection.slot)
+    /// The selection fitted to `layout`: with one icon a ring of it, with several an icon (plus a slot when its
+    /// outer and inner rings point at different providers, accounts, or groups). Nil while nothing is being edited.
+    private func selection(in layout: MenuBarLayout) -> (icon: Int, slot: RingSlot?, isMixed: Bool)? {
+        guard let ringSelection, !layout.icons.isEmpty else { return nil }
+        if layout.icons.count == 1 {
+            return (0, layout.icons[0].inner == nil ? .outer : ringSelection.slot, false)
+        }
+        let index = min(ringSelection.icon, layout.icons.count - 1)
+        let icon = layout.icons[index]
+        let isMixed = icon.inner.map { inner in
+            inner.provider != icon.outer.provider
+                || inner.accountID != icon.outer.accountID
+                || inner.group != icon.outer.group
+        } ?? false
+        return (index, isMixed ? ringSelection.slot : nil, isMixed)
     }
 
     /// Opens or closes the editing rows, resizing the panel with them.
     private func select(_ selection: RingSelection?) {
-        withAnimation(UsagePanelView.resize) { ringSelection = selection }
+        withAnimation(reduceMotion ? nil : UsagePanelView.resize) { ringSelection = selection }
     }
 
     private func editIcon(_ index: Int, _ change: (inout MenuBarIcon) -> Void) {
-        store.settings.editMenuBarLayout { change(&$0.icons[index]) }
+        store.settings.editMenuBarLayout { layout in
+            guard index < layout.icons.count else { return }
+            change(&layout.icons[index])
+        }
     }
 
     // MARK: Presets
@@ -98,6 +124,20 @@ extension SettingsView {
     /// `scale` shrinks the slice of menu bar with its padding, for a row that doesn't fit at full size.
     private func ringTile(_ label: String, _ layout: MenuBarLayout, image: NSImage, selected: Bool, scale: CGFloat = 1) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9 * scale)
+        let isDark = colorScheme == .dark
+        let fillColor: Color = isDark
+            ? Color(red: 38 / 255, green: 38 / 255, blue: 54 / 255).opacity(selected ? 0.82 : 0.52)
+            : Color.primary.opacity(selected ? 0.13 : 0.055)
+        let glyphColor: Color = isDark
+            ? .white.opacity(selected ? 0.96 : 0.72)
+            : Color.primary.opacity(selected ? 0.94 : 0.65)
+        let borderOpacity: Double = if selected {
+            contrast == .increased ? 0.75 : (isDark ? 0.5 : 0.36)
+        } else {
+            contrast == .increased ? 0.25 : 0.10
+        }
+        let borderColor: Color = isDark ? .white.opacity(borderOpacity) : Color.primary.opacity(borderOpacity)
+
         return Button {
             store.settings.menuBarLayout = layout
             select(nil)
@@ -106,12 +146,11 @@ extension SettingsView {
                 .resizable()
                 .renderingMode(.template)
                 .frame(width: image.size.width * scale, height: image.size.height * scale)
-                .foregroundStyle(.white.opacity(0.92))
+                .foregroundStyle(glyphColor)
                 .padding(.horizontal, 7 * scale)
                 .frame(height: 28 * scale)
-                .background(shape.fill(Color(red: 40 / 255, green: 40 / 255, blue: 60 / 255).opacity(0.65)))
-                .overlay { shape.strokeBorder(.white.opacity(selected ? 0.4 : 0.08), lineWidth: selected ? 1 : 0.5) }
-                .opacity(selected ? 1 : 0.6)
+                .background(shape.fill(fillColor))
+                .overlay { shape.strokeBorder(borderColor, lineWidth: selected ? 1 : 0.5) }
                 .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -159,7 +198,10 @@ extension SettingsView {
                                help: "Icon \(index + 1): \(icon.rings.map(ringTargetName).unique().joined(separator: " and "))",
                                onSelect: { select(selected?.icon == index ? nil : RingSelection(icon: index)) },
                                onRemove: {
-                                   settings.editMenuBarLayout { $0.removeIcon(at: index) }
+                                   settings.editMenuBarLayout { layout in
+                                       guard index < layout.icons.count else { return }
+                                       layout.removeIcon(at: index)
+                                   }
                                    select(nil)
                                })
                 }
@@ -203,80 +245,103 @@ extension SettingsView {
 
     /// The picked ring's (or icon's) provider, account, window, model group and percentage.
     @ViewBuilder
-    private func ringInspector(tracked: [ProviderID], icon index: Int, slot: RingSlot?) -> some View {
+    private func ringInspector(tracked: [ProviderID], icon index: Int, slot: RingSlot?, showsSlotPicker: Bool) -> some View {
         let layout = store.settings.menuBarLayout
-        let icon = layout.icons[index]
-        let source = slot.flatMap { icon[$0] } ?? icon.outer
-        let providerAccounts = store.settings.accounts(for: source.provider)
-        let resolvedState = source.accountID.map { store.state(forAccount: $0) } ?? store.state(for: source.provider)
-        let groups = resolvedState.snapshot?.groups ?? []
+        if index < layout.icons.count {
+            let icon = layout.icons[index]
+            let source = slot.flatMap { icon[$0] } ?? icon.outer
+            let providerAccounts = store.settings.accounts(for: source.provider)
+            let resolvedState = source.accountID.map { store.state(forAccount: $0) } ?? store.state(for: source.provider)
+            let groups = resolvedState.snapshot?.groups ?? []
 
-        divider
-        row("Provider") {
-            HStack(spacing: 4) {
-                ForEach(tracked) { provider in
-                    let on = provider == source.provider
-                    Button {
-                        editIcon(index) { icon in
-                            if let slot { icon.setProvider(provider, slot: slot) } else { icon.setProvider(provider) }
+            if showsSlotPicker, let slot {
+                SettingsDivider()
+                SettingsRow("Ring") {
+                    PillPicker(options: [(RingSlot.outer, "Outer"), (.inner, "Inner")], selection: Binding(
+                        get: { slot },
+                        set: { ringSelection = RingSelection(icon: index, slot: $0) }))
+                }
+                .help("This icon's outer and inner rings track different sources; pick which ring to edit")
+            }
+            SettingsDivider()
+            SettingsRow("Provider") {
+                HStack(spacing: 4) {
+                    ForEach(tracked) { provider in
+                        let on = provider == source.provider
+                        Button {
+                            editIcon(index) { icon in
+                                if let slot { icon.setProvider(provider, slot: slot) } else { icon.setProvider(provider) }
+                            }
+                        } label: {
+                            ProviderLogo(provider: provider, size: 13)
+                                .opacity(on ? 1 : 0.55)
+                                .frame(width: 28)
+                                .chip(selected: on, outlined: true)
                         }
-                    } label: {
-                        ProviderLogo(provider: provider, size: 13)
-                            .opacity(on ? 1 : 0.55)
-                            .frame(width: 28)
-                            .chip(selected: on, outlined: true)
+                        .buttonStyle(.plain)
+                        .help(provider.displayName)
+                        .accessibilityLabel(provider.displayName)
+                        .accessibilityAddTraits(on ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .help(provider.displayName)
-                    .accessibilityLabel(provider.displayName)
-                    .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
-        }
-        if providerAccounts.count > 1 {
-            divider
-            row("Account") {
-                let options: [(value: String?, label: String)] =
-                    [(nil, "Closest to limit")] + providerAccounts.map { ($0.id, $0.displayLabel) }
-                menuPicker(options, selection: Binding(
-                    get: { source.accountID.flatMap { id in providerAccounts.contains { $0.id == id } ? id : nil } },
-                    set: { accountID in
-                        editIcon(index) { icon in
-                            if let slot { icon.setAccount(accountID, slot: slot) } else { icon.setAccount(accountID) }
-                        }
-                    }), help: "The \(source.provider.displayName) account this ring reads")
+            if providerAccounts.count > 1 {
+                SettingsDivider()
+                SettingsRow("Account") {
+                    let options: [(value: String?, label: String)] =
+                        [(nil, "Closest to limit")] + providerAccounts.map { ($0.id, $0.displayLabel) }
+                    SettingsMenuPicker(
+                        options,
+                        selection: Binding(
+                            get: { source.accountID.flatMap { id in providerAccounts.contains { $0.id == id } ? id : nil } },
+                            set: { accountID in
+                                editIcon(index) { icon in
+                                    if let slot { icon.setAccount(accountID, slot: slot) } else { icon.setAccount(accountID) }
+                                }
+                            }),
+                        label: "Account",
+                        help: "The \(source.provider.displayName) account this ring reads")
+                }
             }
-        }
-        divider
-        row("Window") {
-            if let slot {
-                PillPicker(options: RingWindow.allCases.map { ($0, $0.label) }, selection: Binding(
-                    get: { source.window },
-                    set: { window in editIcon(index) { $0.setWindow(window, slot: slot) } }))
-            } else {
-                PillPicker(options: IconSpan.allCases.map { (Optional($0), $0.label) }, selection: Binding(
-                    get: { icon.span },
-                    set: { span in if let span { editIcon(index) { $0.setSpan(span) } } }))
+            SettingsDivider()
+            SettingsRow("Window") {
+                if let slot {
+                    PillPicker(options: RingWindow.allCases.map { ($0, $0.label) }, selection: Binding(
+                        get: { source.window },
+                        set: { window in editIcon(index) { $0.setWindow(window, slot: slot) } }))
+                } else {
+                    PillPicker(options: IconSpan.allCases.map { (Optional($0), $0.label) }, selection: Binding(
+                        get: { icon.span },
+                        set: { span in if let span { editIcon(index) { $0.setSpan(span) } } }))
+                }
             }
-        }
-        .help("Week is the month on Codex plans that have one. Closest follows whichever window is nearer its limit.")
-        if groups.count > 1 {
-            divider
-            row("Models") {
-                menuPicker([(nil, "Closest to limit")] + groups.map { ($0, $0) }, selection: Binding(
-                    get: { source.group.flatMap { groups.contains($0) ? $0 : nil } },
-                    set: { group in
-                        editIcon(index) { icon in
-                            if let slot { icon.setGroup(group, slot: slot) } else { icon.setGroup(group) }
-                        }
-                    }), help: "The \(source.provider.displayName) model group this ring reads")
+            .help("Week is the month on Codex plans that have one. Closest follows whichever window is nearer its limit.")
+            if groups.count > 1 {
+                SettingsDivider()
+                SettingsRow("Models") {
+                    SettingsMenuPicker(
+                        [(nil, "Closest to limit")] + groups.map { ($0, $0) },
+                        selection: Binding(
+                            get: { source.group.flatMap { groups.contains($0) ? $0 : nil } },
+                            set: { group in
+                                editIcon(index) { icon in
+                                    if let slot { icon.setGroup(group, slot: slot) } else { icon.setGroup(group) }
+                                }
+                            }),
+                        label: "Models",
+                        help: "The \(source.provider.displayName) model group this ring reads")
+                }
             }
-        }
-        divider
-        row("Percentage") {
-            menuPicker(percentOptions(icon), selection: Binding(
-                get: { icon.percent },
-                set: { percent in editIcon(index) { $0.percent = percent } }), help: "The percentage beside this icon")
+            SettingsDivider()
+            SettingsRow("Percentage") {
+                SettingsMenuPicker(
+                    percentOptions(icon),
+                    selection: Binding(
+                        get: { icon.percent },
+                        set: { percent in editIcon(index) { $0.percent = percent } }),
+                    label: "Percentage",
+                    help: "The percentage beside this icon")
+            }
         }
     }
 
@@ -316,7 +381,12 @@ private struct RingButton: View {
     let onSelect: () -> Void
     let onRemove: (() -> Void)?
 
-    @State private var hovering = false
+    @State private var hoveringChip = false
+    @State private var hoveringRemove = false
+    @Environment(\.panelRevealed) private var revealed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showsRemove: Bool { hoveringChip || hoveringRemove }
 
     var body: some View {
         Button(action: onSelect) {
@@ -333,25 +403,38 @@ private struct RingButton: View {
             .chip(selected: selected, outlined: true)
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { hoveringChip = inside }
+        }
         .overlay(alignment: .topTrailing) {
-            if hovering, let onRemove {
+            if showsRemove, let onRemove {
                 Button(action: onRemove) {
                     Image(systemName: "xmark")
                         .font(.system(size: 6.5, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(hoveringRemove ? .primary : .secondary)
                         .frame(width: 14, height: 14)
                         .background(Circle().fill(.regularMaterial))
                         .overlay(Circle().strokeBorder(Theme.fill2, lineWidth: 0.5))
+                        .frame(width: 18, height: 18)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .pointingHand()
-                .offset(x: 4, y: -4)
+                .offset(x: 6, y: -6)
+                .onHover { inside in
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { hoveringRemove = inside }
+                }
                 .help("Remove")
+                .accessibilityLabel("Remove")
                 .transition(.opacity)
             }
         }
-        .onHover { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } }
+        .onChange(of: revealed) { _, isRevealed in
+            if !isRevealed {
+                hoveringChip = false
+                hoveringRemove = false
+            }
+        }
         .help(help)
         .accessibilityLabel(help)
         .accessibilityAddTraits(selected ? .isSelected : [])

@@ -90,6 +90,7 @@ struct DitherCanvas<Prepared>: View {
     let draw: (GraphicsContext, CGSize, Prepared, Bool) -> Void
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private final class PassCache {
         var size: CGSize?
@@ -102,10 +103,12 @@ struct DitherCanvas<Prepared>: View {
     var body: some View {
         let cache = PassCache()
         ZStack {
-            layer(glow: true, cache: cache)
-                .blur(radius: glow)
-                .opacity(scheme == .dark ? 0.85 : 0.3)
-                .blendMode(scheme == .dark ? .plusLighter : .normal)
+            if !reduceTransparency {
+                layer(glow: true, cache: cache)
+                    .blur(radius: glow)
+                    .opacity(scheme == .dark ? 0.85 : 0.3)
+                    .blendMode(scheme == .dark ? .plusLighter : .normal)
+            }
             layer(glow: false, cache: cache)
         }
         .padding(-bleed)
@@ -152,6 +155,8 @@ struct DitherRing: View, Animatable {
     }
 
     private static let steps = 52
+    private static let gradientBuckets = 10
+    private static let ghostBuckets = 8
 
     /// Precomputed unit-circle trig and dither thresholds for the 52 steps × 2 rows.
     private struct Sample {
@@ -211,6 +216,10 @@ struct DitherRing: View, Animatable {
             var flatLit = Path()
             var flatDim = Path()
             var ghostDim = Path()
+            // Quantized color buckets avoid up to 104 separate Path + context.fill calls per ring.
+            var gradLit = [Path](repeating: Path(), count: Self.gradientBuckets)
+            var gradDim = [Path](repeating: Path(), count: Self.gradientBuckets)
+            var ghostLit = [Path](repeating: Path(), count: Self.ghostBuckets)
 
             for sample in Self.samples {
                 let at = sample.at
@@ -227,12 +236,19 @@ struct DitherRing: View, Animatable {
                         else { flatDim.addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
                         if lit1 { flatLit.addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
                         else { flatDim.addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
+                    } else if heat == 0 {
+                        let u = span > 0 ? min(at / span, 1) : 0
+                        let bucket = min(Self.gradientBuckets - 1, Int(u * Double(Self.gradientBuckets)))
+                        if lit0 { gradLit[bucket].addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
+                        else { gradDim[bucket].addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
+                        if lit1 { gradLit[bucket].addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
+                        else { gradDim[bucket].addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
                     } else {
                         let u = span > 0 ? min(at / span, 1) : 0
                         let baseColor = paceHot
                             ? Theme.Band.color(from: startBand, to: endBand, at: u, power: power)
                             : startBand.color
-                        let litColor = heat > 0 ? baseColor.mix(with: .white, by: heat * 0.8) : baseColor
+                        let litColor = baseColor.mix(with: .white, by: heat * 0.8)
                         var stepLit = Path()
                         var stepDim = Path()
                         if lit0 { stepLit.addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
@@ -249,11 +265,9 @@ struct DitherRing: View, Animatable {
                     let lit0 = sample.ghostHash0 < density0
                     let lit1 = sample.ghostHash1 < density1
                     if lit0 || lit1 {
-                        let color = tipColor.mix(with: ghostColor, by: min(1, d * 4)).opacity(ghostOpacity * (1 - 0.4 * d))
-                        var stepLit = Path()
-                        if lit0 { stepLit.addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
-                        if lit1 { stepLit.addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
-                        prepared.lit.append((color, stepLit))
+                        let bucket = min(Self.ghostBuckets - 1, Int(d * Double(Self.ghostBuckets)))
+                        if lit0 { ghostLit[bucket].addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
+                        if lit1 { ghostLit[bucket].addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
                     }
                     if !lit0 { ghostDim.addRotatedCell(p0, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
                     if !lit1 { ghostDim.addRotatedCell(p1, halfSide: 1.35, cos: sample.cos, sin: sample.sin) }
@@ -265,6 +279,20 @@ struct DitherRing: View, Animatable {
 
             if !flatLit.isEmpty { prepared.lit.append((startBand.color, flatLit)) }
             if !flatDim.isEmpty { prepared.dim.append((startBand.color.opacity(0.35), flatDim)) }
+            if paceHot {
+                for bucket in 0..<Self.gradientBuckets {
+                    guard !gradLit[bucket].isEmpty || !gradDim[bucket].isEmpty else { continue }
+                    let u = (Double(bucket) + 0.5) / Double(Self.gradientBuckets)
+                    let color = Theme.Band.color(from: startBand, to: endBand, at: u, power: power)
+                    if !gradLit[bucket].isEmpty { prepared.lit.append((color, gradLit[bucket])) }
+                    if !gradDim[bucket].isEmpty { prepared.dim.append((color.opacity(0.35), gradDim[bucket])) }
+                }
+            }
+            for bucket in 0..<Self.ghostBuckets where !ghostLit[bucket].isEmpty {
+                let d = (Double(bucket) + 0.5) / Double(Self.ghostBuckets)
+                let color = tipColor.mix(with: ghostColor, by: min(1, d * 4)).opacity(ghostOpacity * (1 - 0.4 * d))
+                prepared.lit.append((color, ghostLit[bucket]))
+            }
             if !ghostDim.isEmpty { prepared.dim.append((ghostColor.opacity(0.12), ghostDim)) }
             return prepared
         } draw: { context, _, prepared, glow in
@@ -357,6 +385,36 @@ struct DitherLedgerChart: View, Animatable {
         let alphaBucket: Int
     }
 
+    private struct TextureGridKey: Hashable {
+        let colSeed: Int
+        let cellCols: Int
+        let rows: Int
+        let owner: Int
+    }
+
+    /// Cached static (`t: 0`) value-noise grids per `(colSeed, cellCols, rows, owner)` so hover scrubbing and
+    /// animations avoid recomputing ~1,500 multi-octave noise evaluations on every frame.
+    private static var textureGridCache: [TextureGridKey: [Double]] = [:]
+    private static let maxTextureGridCache = 512
+
+    private static func textureGrid(colSeed: Int, cellCols: Int, rows: Int, owner: Int) -> [Double] {
+        let key = TextureGridKey(colSeed: colSeed, cellCols: cellCols, rows: rows, owner: owner)
+        if let cached = textureGridCache[key] { return cached }
+        var grid = [Double](repeating: 0, count: rows * cellCols)
+        let baseCol = colSeed * 5
+        for row in 0..<rows {
+            let rowOffset = row * cellCols
+            for c in 0..<cellCols {
+                grid[rowOffset + c] = Dither.texture(baseCol + c, row, t: 0, seed: owner)
+            }
+        }
+        if textureGridCache.count >= maxTextureGridCache {
+            textureGridCache.removeAll(keepingCapacity: true)
+        }
+        textureGridCache[key] = grid
+        return grid
+    }
+
     private struct Prepared {
         var lit: [(color: Color, path: Path)] = []
         var dim: [(color: Color, path: Path)] = []
@@ -430,6 +488,8 @@ struct DitherLedgerChart: View, Animatable {
                 let colAlpha = hoverDim * inRangeAlpha
                 let alphaBucket = Int((colAlpha * 20).rounded())
 
+                var cachedGrids: [Int: [Double]] = [:]
+
                 for row in 0..<rows {
                     let cy = size.height - (CGFloat(row) + 0.5) * pitch
                     if row >= owners.count {
@@ -463,9 +523,19 @@ struct DitherLedgerChart: View, Animatable {
                     }
                     if isHighlighted { edgeBoost += 0.5 }
 
+                    let grid: [Double]
+                    if let existing = cachedGrids[owner] {
+                        grid = existing
+                    } else {
+                        let loaded = Self.textureGrid(colSeed: col.seed, cellCols: cellCols, rows: rows, owner: owner)
+                        cachedGrids[owner] = loaded
+                        grid = loaded
+                    }
+                    let rowOffset = row * cellCols
+
                     for c in 0..<cellCols {
                         let center = CGPoint(x: colOriginX + (CGFloat(c) + 0.5) * pitch, y: cy)
-                        let density = 0.12 + edgeBoost + Dither.texture(col.seed * 5 + c, row, t: 0, seed: owner)
+                        let density = 0.12 + edgeBoost + grid[rowOffset + c]
                         if Dither.lit(c, row, density) {
                             litPaths[key, default: Path()].addCell(center, pitch * 0.7)
                         } else {
@@ -758,14 +828,12 @@ struct DitherShareBar: View, Animatable {
                     context.fill(slice.sparkPath, with: .color(slice.sparkColor))
                 }
 
-                // Stroke the slice's border along `outline ∩ sliceRect` without CGPath boolean intersection:
-                // (∂outline ∩ clipRect) clipped to sliceRect, plus the vertical boundary edges inside `outline`.
+                // Stroke the slice's border along `outline ∩ sliceRect` using a copied clip context (no offscreen layer).
                 let clipRect = slice.rect.insetBy(dx: 0.6, dy: 0)
                 if clipRect.width > 0 {
-                    context.drawLayer { layer in
-                        layer.clip(to: Path(clipRect))
-                        layer.stroke(prepared.outline, with: .color(slice.edgeColor), lineWidth: 1.2)
-                    }
+                    var clipped = context
+                    clipped.clip(to: Path(clipRect))
+                    clipped.stroke(prepared.outline, with: .color(slice.edgeColor), lineWidth: 1.2)
                     var dividers = Path()
                     if clipRect.minX > 0.6 {
                         dividers.move(to: CGPoint(x: clipRect.minX, y: 0))

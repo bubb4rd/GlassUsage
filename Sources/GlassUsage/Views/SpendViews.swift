@@ -37,15 +37,16 @@ struct SpendSection: View {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 64)
                 }
             } else if !summary.hasChartUsage {
-                Text("Token counts from Claude Code, Codex CLI, Muse Code and omp logs show up here after your first session.")
+                Text("Token counts from Claude Code, Codex CLI, Antigravity, Muse Code and omp logs show up here after your first session.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
             } else {
                 let palette = SpendPalette(style: colors, providers: summary.providers)
-                if summary.providers.count > 1 {
-                    ProviderShare(summary: summary, palette: palette).padding(.top, 10)
+                let activeProviders = summary.providers.filter { summary.total(for: $0, byCost: summary.leadsWithCost) > 0 }
+                if activeProviders.count > 1 {
+                    ProviderShare(summary: summary, providers: activeProviders, palette: palette).padding(.top, 10)
                 }
                 switch style {
                 case .ledger: SpendLedger(summary: summary, range: range, breakdown: $breakdown, lists: lists, palette: palette)
@@ -74,7 +75,7 @@ struct SpendSection: View {
                     .foregroundStyle(.tertiary)
             }
             .monospacedDigit()
-            .animation(.smooth(duration: 0.3), value: byValue ? summary.cost : Double(summary.tokens.total))
+            .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: byValue ? summary.cost : Double(summary.tokens.total))
             .help(costNote)
             .accessibilityElement(children: .combine)
         }
@@ -110,11 +111,13 @@ private struct SpendLedger: View {
 
         VStack(alignment: .leading, spacing: 0) {
             let amount: (Double) -> String = byCost ? Format.dollars : { Format.tokens(Int($0)) }
-            let full = "avg \(amount(average))/day · peak \(amount(peak))"
+            let avgPrefix = summary.days.count > range.dayCount ? "\(summary.days.count)d avg" : "avg"
+            let full = "\(avgPrefix) \(amount(average))/day · peak \(amount(peak))"
             HStack(spacing: 5) {
                 HorizontalRule()
                     .stroke(Color.primary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
                     .frame(width: 12, height: 1)
+                    .accessibilityHidden(true)
                 Text(full)
                 Spacer(minLength: 0)
             }
@@ -145,7 +148,7 @@ private struct SpendLedger: View {
             .lineLimit(1)
             .padding(.top, 9)
 
-            if !lists.isEmpty {
+            if !summary.models.isEmpty, !lists.isEmpty {
                 BreakdownRows(summary: summary, breakdown: $breakdown, lists: lists, palette: palette).padding(.top, 8)
             }
         }
@@ -169,6 +172,7 @@ private struct LedgerChartBlock: View {
     @State private var chartWidth: CGFloat = 1
     @Environment(\.chartFill) private var fill
     @Environment(\.revealDelay) private var base
+    @Environment(\.panelRevealed) private var revealed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let chartHeight: CGFloat = 52
@@ -192,6 +196,7 @@ private struct LedgerChartBlock: View {
                     .offset(y: Self.chartHeight * (1 - average / peak) - 0.5)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: average / peak)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
             .padding(.top, 6)
 
@@ -202,6 +207,8 @@ private struct LedgerChartBlock: View {
                 .padding(.top, 5)
         }
         .onChange(of: summary.days.count) { hoveredIndex = nil }
+        .onChange(of: range) { hoveredIndex = nil }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hoveredIndex = nil } }
     }
 
     private func ditherChart(grown: Bool, stagger: Double) -> some View {
@@ -256,13 +263,17 @@ private struct LedgerChartBlock: View {
     private func solidChart(grown: Bool, stagger: Double) -> some View {
         HStack(alignment: .bottom, spacing: spacing) {
             ForEach(Array(summary.days.enumerated()), id: \.element.id) { index, day in
+                let isDimmed = hoveredIndex != nil && hoveredIndex != index
+                let hasUnpricedTokens = byCost && day.cost <= 0 && day.tokens > 0
                 SolidDayBar(segments: day.segments(summary.providers, byCost: byCost), palette: palette,
                             height: Self.chartHeight * values[index] / peak,
-                            progress: grown || reduceMotion ? 1 : 0)
-                    .animation(Motion.curve(grown, Motion.draw, delay: base + 0.05 + stagger * Double(index)), value: grown)
+                            progress: grown || reduceMotion ? 1 : 0,
+                            hasUnpricedTokens: hasUnpricedTokens)
+                    .animation(reduceMotion ? nil : Motion.curve(grown, Motion.draw, delay: base + 0.05 + stagger * Double(index)), value: grown)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: range)
                     .frame(maxWidth: .infinity, maxHeight: Self.chartHeight, alignment: .bottom)
-                    .opacity(day.inRange ? 1 : 0.55)
+                    .opacity((day.inRange ? 1 : 0.55) * (isDimmed ? 0.45 : 1))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isDimmed)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: day.inRange)
                     .contentShape(Rectangle())
                     .onHover { inside in
@@ -299,7 +310,8 @@ private struct LedgerChartBlock: View {
     }
 }
 
-/// A solid-mode day column, stacked by provider; empty days keep a baseline stub so the timeline stays readable.
+/// A solid-mode day column, stacked by provider; empty days keep a baseline stub so the timeline stays readable,
+/// and days with only unpriced tokens show a taller muted stub so they stay distinct from zero-usage days.
 private struct SolidDayBar: View {
     /// Provider slices, top of the stack first, with their share of the column.
     let segments: [(provider: ProviderID, share: Double)]
@@ -307,10 +319,15 @@ private struct SolidDayBar: View {
     let height: CGFloat
     /// 0 folds the column to its baseline, 1 draws it at full height.
     let progress: CGFloat
+    var hasUnpricedTokens = false
 
     var body: some View {
         if height < 1 || segments.isEmpty {
-            Capsule().fill(Theme.track).frame(height: 2).opacity(progress)
+            if hasUnpricedTokens {
+                Capsule().fill(Color.primary.opacity(0.35)).frame(height: 4).opacity(progress)
+            } else {
+                Capsule().fill(Theme.track).frame(height: 2).opacity(progress)
+            }
         } else {
             let slit: CGFloat = segments.count > 1 && height >= CGFloat(segments.count) * 4 ? 1 : 0
             let inner = height - slit * CGFloat(segments.count - 1)
@@ -360,8 +377,25 @@ private struct SpendCalendar: View {
         var id: Date { start }
     }
 
+    private struct WeeksKey: Equatable {
+        let first: Date?
+        let last: Date?
+        let count: Int
+        let tokens: Int
+        let cost: Double
+        let range: SpendRange
+    }
+
+    @State private var cachedWeeks: [Week] = []
+    @State private var cachedKey: WeeksKey?
+
+    private var weeksKey: WeeksKey {
+        WeeksKey(first: summary.days.first?.day, last: summary.days.last?.day,
+                 count: summary.days.count, tokens: summary.tokens.total, cost: summary.cost, range: range)
+    }
+
     var body: some View {
-        let weeks = buildWeeks()
+        let weeks = cachedKey == weeksKey ? cachedWeeks : Self.buildWeeks(days: summary.days)
         let byCost = summary.chartsByCost
         let peak = max(summary.days.map { $0.value(byCost: byCost) }.max() ?? 0, .leastNonzeroMagnitude)
         let cellHeight: CGFloat = weeks.count > 2 ? 14 : 20
@@ -379,20 +413,32 @@ private struct SpendCalendar: View {
         }
         .padding(.top, 10)
         .monospacedDigit()
+        .onAppear { refreshWeeksCache() }
+        .onChange(of: weeksKey) { refreshWeeksCache() }
+    }
+
+    private func refreshWeeksCache() {
+        let key = weeksKey
+        guard cachedKey != key else { return }
+        cachedWeeks = Self.buildWeeks(days: summary.days)
+        cachedKey = key
     }
 
     private var chips: some View {
         let tokens = summary.tokens
         return HStack(spacing: 6) {
-            chip(Format.tokens(tokens.output), "out", color: palette.output, help: "Output tokens")
-            chip(Format.tokens(tokens.input), "in", color: palette.input, help: "Fresh input tokens")
+            chip(Format.tokens(tokens.output), "out", color: palette.output,
+                 help: "Output tokens", spoken: "Output tokens: \(Format.tokens(tokens.output))")
+            chip(Format.tokens(tokens.input), "in", color: palette.input,
+                 help: "Fresh input tokens", spoken: "Fresh input tokens: \(Format.tokens(tokens.input))")
             chip(share(tokens.cacheRead, of: tokens.total), "cache hits", color: palette.cacheHits,
                  help: "Cache read \(Format.tokens(tokens.cacheRead)) · cache write \(Format.tokens(tokens.cacheWrite)) "
-                     + "(\(share(tokens.cacheWrite, of: tokens.total)))")
+                     + "(\(share(tokens.cacheWrite, of: tokens.total)))",
+                 spoken: "Cache hit rate: \(share(tokens.cacheRead, of: tokens.total))")
         }
     }
 
-    private func chip(_ value: String, _ label: String, color: Color, help: String) -> some View {
+    private func chip(_ value: String, _ label: String, color: Color, help: String, spoken: String) -> some View {
         HStack(spacing: 5) {
             Dot(color: color, size: 6)
             Text("\(emphasis(value, weight: .semibold)) \(label)")
@@ -403,15 +449,17 @@ private struct SpendCalendar: View {
         .frame(height: 20)
         .background(RoundedRectangle(cornerRadius: 6).fill(Theme.fill1))
         .help(help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken)
     }
 
     /// Whole weeks from the one holding the first charted day through the current one, in the
     /// locale's week order. Slots before the chart are empty; days after today are outlined.
-    private func buildWeeks() -> [Week] {
+    private static func buildWeeks(days: [DaySpend]) -> [Week] {
         let calendar = Calendar.current
-        guard let first = summary.days.first?.day, let last = summary.days.last?.day,
+        guard let first = days.first?.day, let last = days.last?.day,
               var start = calendar.dateInterval(of: .weekOfYear, for: first)?.start else { return [] }
-        let byDay = Dictionary(summary.days.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
+        let byDay = Dictionary(days.map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
         var weeks: [Week] = []
         while start <= last {
             var hasInRange = false
@@ -450,6 +498,7 @@ private struct CalendarGridBlock: View {
 
     @State private var hovered: Date?
     @Environment(\.revealDelay) private var base
+    @Environment(\.panelRevealed) private var revealed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let labelWidth: CGFloat = 40
@@ -469,6 +518,7 @@ private struct CalendarGridBlock: View {
                 }
                 .font(.system(size: 9.5))
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
 
                 ForEach(Array(weeks.enumerated()), id: \.element.id) { index, week in
                     weekRow(week, index: index, grown: grown)
@@ -477,6 +527,8 @@ private struct CalendarGridBlock: View {
                 readout.padding(.top, 2)
             }
         }
+        .onChange(of: range) { hovered = nil }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovered = nil } }
     }
 
     /// Cells pop in along a diagonal wave from the first week's first day.
@@ -494,7 +546,7 @@ private struct CalendarGridBlock: View {
                         .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: range)
                         .scaleEffect(grown || reduceMotion ? 1 : 0.4)
                         .opacity(grown ? 1 : 0)
-                        .animation(Motion.curve(grown, Motion.enter, delay: base + 0.04 + 0.025 * Double(index + offset)),
+                        .animation(reduceMotion ? nil : Motion.curve(grown, Motion.enter, delay: base + 0.04 + 0.025 * Double(index + offset)),
                                    value: grown)
                 }
             }
@@ -531,6 +583,9 @@ private struct CalendarGridBlock: View {
             let segments = day.segments(summary.providers, byCost: byCost)
             let slit = segments.count > 1 ? palette.slit : 0
             let inner = cellHeight - slit * CGFloat(segments.count - 1)
+            let isHovered = hovered == day.id
+            let isDimmed = hovered != nil && !isHovered
+            let hasUnpricedTokens = byCost && day.cost <= 0 && day.tokens > 0
             VStack(spacing: slit) {
                 ForEach(segments, id: \.provider) { segment in
                     Rectangle()
@@ -540,13 +595,17 @@ private struct CalendarGridBlock: View {
                 }
             }
             .frame(maxHeight: .infinity, alignment: .bottom)
-            .background(Theme.track)
+            .background(hasUnpricedTokens ? Color.primary.opacity(0.22) : Theme.track)
             .clipShape(shape)
             .overlay {
-                if day.isToday {
+                if isHovered {
+                    shape.strokeBorder(Color.primary.opacity(0.75), lineWidth: 1.25)
+                } else if day.isToday {
                     shape.strokeBorder(Color.primary.opacity(0.55), lineWidth: 1)
                 }
             }
+            .opacity(isDimmed ? 0.55 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
             .contentShape(shape)
             .onHover { inside in
                 if inside { hovered = day.id } else if hovered == day.id { hovered = nil }
@@ -665,7 +724,9 @@ private struct BreakdownRows: View {
             VStack(spacing: 0) {
                 switch shown {
                 case .models:
-                    ForEach(Array(summary.models.prefix(5).enumerated()), id: \.element.id) { index, model in
+                    let hasOverflow = summary.models.count > 5
+                    let leading = hasOverflow ? Array(summary.models.prefix(4)) : summary.models
+                    ForEach(Array(leading.enumerated()), id: \.element.id) { index, model in
                         BreakdownRow(name: model.displayName, tokens: model.tokens.total, cost: model.cost,
                                      fraction: fraction(tokens: model.tokens.total, cost: model.cost),
                                      byCost: summary.leadsWithCost, help: model.model,
@@ -673,6 +734,21 @@ private struct BreakdownRows: View {
                             ProviderLogo(provider: model.provider, size: 12)
                         }
                         .reveal(after: Self.rowDelay(index))
+                    }
+                    if hasOverflow {
+                        let rest = summary.models.dropFirst(4)
+                        let restTokens = rest.reduce(0) { $0 + $1.tokens.total }
+                        let restCost = rest.reduce(0) { $0 + $1.cost }
+                        let restNames = rest.map(\.displayName).joined(separator: ", ")
+                        BreakdownRow(name: "Other (\(rest.count))", tokens: restTokens, cost: restCost,
+                                     fraction: fraction(tokens: restTokens, cost: restCost),
+                                     byCost: summary.leadsWithCost, help: restNames,
+                                     bar: Self.neutral) {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .reveal(after: Self.rowDelay(leading.count))
                     }
                 case .projects:
                     ForEach(Array(summary.projects.enumerated()), id: \.element.id) { index, project in
@@ -734,6 +810,7 @@ private struct BreakdownRow<Icon: View>: View {
     @State private var hovering = false
     @Environment(\.panelRevealed) private var revealed
     @Environment(\.chartFill) private var fill
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let figures = SpendText.figures(tokens: tokens, cost: cost, byCost: byCost)
@@ -760,19 +837,20 @@ private struct BreakdownRow<Icon: View>: View {
             .frame(height: 21)
             if fill == .dither {
                 DitherLine(fraction: fraction, color: bar)
-                    .animation(.smooth(duration: 0.3), value: fraction)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: fraction)
             } else {
                 RoundedRectangle(cornerRadius: 1)
                     .fill(bar)
                     .frame(height: 2)
                     .scaleEffect(x: min(max(fraction, 0), 1), anchor: .leading)
-                    .animation(.smooth(duration: 0.3), value: fraction)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: fraction)
             }
         }
         .font(.system(size: 12.5))
         .frame(height: 26, alignment: .top)
         .contentShape(.rect)
         .onHover { hovering = $0 }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovering = false } }
         .help(help)
         .accessibilityElement(children: .combine)
     }
@@ -796,6 +874,8 @@ private extension LocalSource {
 private struct LogoHint: View {
     let settings: AppSettings
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: 8) {
             Button {
@@ -814,7 +894,7 @@ private struct LogoHint: View {
             .help("Show each project's logo and count subfolders and worktrees toward their repository. macOS asks for access to these folders first.")
             Spacer(minLength: 6)
             Button {
-                withAnimation(.easeOut(duration: 0.2)) { settings.logoHintDismissed = true }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { settings.logoHintDismissed = true }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))
@@ -824,6 +904,7 @@ private struct LogoHint: View {
             .foregroundStyle(.tertiary)
             .pointingHand()
             .help("Hide. This can be turned on in Settings.")
+            .accessibilityLabel("Dismiss")
         }
         .buttonStyle(.plain)
         .font(.system(size: 11.5))
@@ -832,11 +913,33 @@ private struct LogoHint: View {
     }
 }
 
-/// The range's lead figure by provider: one bar split across the panel, then each provider with its figure.
-/// Hovering a slice or a name picks that provider out in both. The bar sweeps in as the charts grow.
+/// The range's lead figure by provider: computes totals and slices once, then hands them to
+/// `ProviderShareContent` so hover scrubbing never recomputes totals or accessibility text.
 private struct ProviderShare: View {
     let summary: SpendSummary
+    let providers: [ProviderID]
     let palette: SpendPalette
+
+    static let ditherHeight: CGFloat = 32
+
+    var body: some View {
+        let byCost = summary.leadsWithCost
+        let totals = providers.map { (provider: $0, value: summary.total(for: $0, byCost: byCost)) }
+        let sum = max(totals.reduce(0) { $0 + $1.value }, .leastNonzeroMagnitude)
+        let slices = totals.map { (provider: $0.provider, share: $0.value / sum) }
+        let shares = ProviderShares(Dictionary(uniqueKeysWithValues: slices.map { ($0.provider, $0.share) }))
+        let colors = Dictionary(uniqueKeysWithValues: ProviderID.allCases.map { ($0, palette.color(for: $0)) })
+        ProviderShareContent(totals: totals, slices: slices, shares: shares, colors: colors, palette: palette, byCost: byCost)
+    }
+}
+
+private struct ProviderShareContent: View {
+    let totals: [(provider: ProviderID, value: Double)]
+    let slices: [(provider: ProviderID, share: Double)]
+    let shares: ProviderShares
+    let colors: [ProviderID: Color]
+    let palette: SpendPalette
+    let byCost: Bool
 
     @State private var hovered: ProviderID?
     @State private var width: CGFloat = 1
@@ -845,61 +948,56 @@ private struct ProviderShare: View {
     @Environment(\.panelRevealed) private var revealed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    static let ditherHeight: CGFloat = 32
-
     var body: some View {
-        let byCost = summary.leadsWithCost
-        let totals = summary.providers.map { (provider: $0, value: summary.total(for: $0, byCost: byCost)) }
-        let sum = max(totals.reduce(0) { $0 + $1.value }, .leastNonzeroMagnitude)
-        let slices = totals.map { (provider: $0.provider, share: $0.value / sum) }
-        let shares = ProviderShares(Dictionary(uniqueKeysWithValues: slices.map { ($0.provider, $0.share) }))
-        let colors = Dictionary(uniqueKeysWithValues: ProviderID.allCases.map { ($0, palette.color(for: $0)) })
         VStack(alignment: .leading, spacing: 6) {
             Revealing { shown in
-                bar(shares, colors: colors, highlighted: hovered, shown: shown)
+                bar(shown: shown)
             }
-            .frame(height: fill == .dither ? Self.ditherHeight : 8)
+            .frame(height: fill == .dither ? ProviderShare.ditherHeight : 8)
             .contentShape(.rect)
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = max($0, 1) }
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let point):
+                    let ratio = min(max(point.x / width, 0), 1)
                     var edge = 0.0
                     let next = slices.first { slice in
                         edge += slice.share
-                        return point.x / width < edge
-                    }?.provider
+                        return ratio <= edge
+                    }?.provider ?? slices.last?.provider
                     if hovered != next { hovered = next }
                 case .ended:
                     if hovered != nil { hovered = nil }
                 }
             }
-            legend(totals, byCost: byCost)
+            legend
         }
+        .onChange(of: revealed) { _, isRevealed in if !isRevealed { hovered = nil } }
+        .onChange(of: totals.map(\.provider)) { hovered = nil }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(totals.map { "\($0.provider.displayName) \(figure($0.value, byCost: byCost))" }.joined(separator: ", "))
+        .accessibilityLabel(totals.map { "\($0.provider.displayName) \(figure($0.value))" }.joined(separator: ", "))
     }
 
     @ViewBuilder
-    private func bar(_ shares: ProviderShares, colors: [ProviderID: Color], highlighted: ProviderID?, shown: Bool) -> some View {
+    private func bar(shown: Bool) -> some View {
         let progress: Double = shown || reduceMotion ? 1 : 0
         if fill == .dither {
             // The texture drifts while the panel is open.
             TimelineView(.animation(minimumInterval: 1 / 12, paused: !revealed || reduceMotion)) { timeline in
-                DitherShareBar(shares: shares, colors: colors, progress: progress, highlighted: highlighted,
+                DitherShareBar(shares: shares, colors: colors, progress: progress, highlighted: hovered,
                                t: Dither.time(timeline.date), live: revealed && !reduceMotion)
-                    .animation(Motion.curve(shown, Motion.draw, delay: base + 0.05), value: shown)
+                    .animation(reduceMotion ? nil : Motion.curve(shown, Motion.draw, delay: base + 0.05), value: shown)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.4), value: shares)
             }
         } else {
-            SolidShareBar(shares: shares, colors: colors, progress: progress, highlighted: highlighted)
-                .animation(Motion.curve(shown, Motion.draw, delay: base + 0.05), value: shown)
+            SolidShareBar(shares: shares, colors: colors, progress: progress, highlighted: hovered)
+                .animation(reduceMotion ? nil : Motion.curve(shown, Motion.draw, delay: base + 0.05), value: shown)
                 .animation(reduceMotion ? nil : .smooth(duration: 0.4), value: shares)
         }
     }
 
     /// Two providers to a row, each with its color in the bar, its logo and its figure at the end.
-    private func legend(_ totals: [(provider: ProviderID, value: Double)], byCost: Bool) -> some View {
+    private var legend: some View {
         let rows = stride(from: 0, to: totals.count, by: 2).map { Array(totals[$0..<min($0 + 2, totals.count)]) }
         return Grid(horizontalSpacing: 12, verticalSpacing: 0) {
             ForEach(rows.indices, id: \.self) { row in
@@ -915,7 +1013,7 @@ private struct ProviderShare: View {
                             }
                             Text(item.provider.displayName).fontWeight(.medium).lineLimit(1)
                             Spacer(minLength: 2)
-                            Text(figure(item.value, byCost: byCost))
+                            Text(figure(item.value))
                                 .foregroundStyle(.secondary)
                                 .contentTransition(.numericText(value: item.value))
                                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: item.value)
@@ -936,10 +1034,10 @@ private struct ProviderShare: View {
         .font(.system(size: 12))
         .monospacedDigit()
         .padding(.horizontal, -5)
-        .animation(.easeOut(duration: 0.15), value: hovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
     }
 
-    private func figure(_ value: Double, byCost: Bool) -> String {
+    private func figure(_ value: Double) -> String {
         byCost ? Format.dollars(value) : Format.tokens(Int(value))
     }
 }
