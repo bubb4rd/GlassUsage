@@ -44,6 +44,42 @@ import Testing
         }
     }
 
+    @Test func antigravityTierFormattingCoversGoogleSubscriptions() throws {
+        let ultra = try json("""
+        {"jsonrpc":"2.0","id":2,"result":{"_meta":{"antigravity":{"tier":{"name":"Google AI Ultra","id":"g1-ultra-lite-tier"}}}}}
+        """)
+        #expect(AntigravityProvider.parseACPTier(ultra) == "AI Ultra")
+
+        let pro = try json("""
+        {"jsonrpc":"2.0","id":2,"result":{"_meta":{"antigravity":{"tier":{"name":"Google AI Pro","id":"g1-pro-tier"}}}}}
+        """)
+        #expect(AntigravityProvider.parseACPTier(pro) == "AI Pro")
+
+        let plus = try json("""
+        {"jsonrpc":"2.0","id":2,"result":{"_meta":{"antigravity":{"tier":{"name":"Google AI Plus","id":"g1-plus-tier"}}}}}
+        """)
+        #expect(AntigravityProvider.parseACPTier(plus) == "AI Plus")
+
+        #expect(AntigravityProvider.planName(name: "Google One AI Pro", id: "g1-pro-tier") == "AI Pro")
+        #expect(AntigravityProvider.planName(name: "Google AI Free", id: "free-tier") == "Free")
+        #expect(AntigravityProvider.planName(name: "Gemini Code Assist for individuals", id: "free-tier") == "Free")
+        #expect(AntigravityProvider.planName(name: "Gemini Code Assist Standard", id: "standard-tier") == "Standard")
+        #expect(AntigravityProvider.planName(name: "Gemini Code Assist Enterprise", id: "enterprise-tier") == "Enterprise")
+        #expect(AntigravityProvider.planName(name: "Gemini Enterprise", id: nil) == "Enterprise")
+        #expect(AntigravityProvider.planName(name: nil, id: "g1-ultra-lite-tier") == "AI Ultra")
+        #expect(AntigravityProvider.planName(name: nil, id: "g1-pro-tier") == "AI Pro")
+        #expect(AntigravityProvider.planName(name: nil, id: "free-tier") == "Free")
+        #expect(AntigravityProvider.planName(name: nil, id: nil) == nil)
+
+        let usageWithPlan = try json("""
+        {"tier": {"name": "Google AI Pro", "id": "g1-pro-tier"},
+         "groups": [{"name": "Gemini Models", "buckets": [
+           {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-16T03:36:04Z"}]}]}
+        """)
+        #expect(try AntigravityProvider.parseUsage(usageWithPlan, fetchedAt: .now).plan == "AI Pro")
+        #expect(try AntigravityProvider.parseUsage(usageWithPlan, plan: "AI Ultra", fetchedAt: .now).plan == "AI Ultra")
+    }
+
     private func bytes(_ hex: String) -> ArraySlice<UInt8> {
         ArraySlice(stride(from: 0, to: hex.count, by: 2).map {
             let start = hex.index(hex.startIndex, offsetBy: $0)
@@ -272,6 +308,82 @@ import Testing
             == ["/work/a/.credentials.json", "/work/b/.credentials.json"])
     }
 
+    @Test func claudeProfileParsesCurrentSubscriptionAndTier() throws {
+        let pro = try #require(ClaudeProvider.parseProfile(try json("""
+        {"account": {"uuid": "acct-1", "email": "me@example.com", "has_claude_max": false, "has_claude_pro": true},
+         "organization": {"organization_type": "claude_pro", "rate_limit_tier": "default_claude_ai"}}
+        """)))
+        #expect(pro == ClaudeProvider.AccountMetadata(plan: "Pro", email: "me@example.com", accountUUID: "acct-1"))
+
+        let max5 = try #require(ClaudeProvider.parseProfile(try json("""
+        {"account": {"has_claude_max": true, "has_claude_pro": false},
+         "organization": {"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_5x"}}
+        """)))
+        #expect(max5.plan == "Max 5x")
+
+        let max20 = try #require(ClaudeProvider.parseProfile(try json("""
+        {"account": {"has_claude_max": true},
+         "organization": {"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}}
+        """)))
+        #expect(max20.plan == "Max 20x")
+
+        let team = try #require(ClaudeProvider.parseProfile(try json("""
+        {"organization": {"organization_type": "claude_team", "rate_limit_tier": "default_claude_ai"}}
+        """)))
+        #expect(team.plan == "Team")
+
+        let fallbackFlags = try #require(ClaudeProvider.parseProfile(try json("""
+        {"account": {"has_claude_max": false, "has_claude_pro": true}, "organization": {}}
+        """)))
+        #expect(fallbackFlags.plan == "Pro")
+    }
+
+    @Test func claudeLocalConfigOverridesStaleKeychainPlanOnlyForMatchingAccount() throws {
+        let staleKeychain = try #require(ClaudeProvider.parseCredentials(Data("""
+        {"claudeAiOauth": {
+          "accessToken": "tok",
+          "subscriptionType": "max",
+          "subscriptionTypeSource": "sign_in",
+          "rateLimitTier": "default_claude_max_5x",
+          "accountUuid": "acct-1",
+          "scopes": ["user:inference", "user:profile"]
+        }}
+        """.utf8)))
+        #expect(staleKeychain.plan == "Max 5x")
+        #expect(staleKeychain.supportsProfile)
+
+        let matchingConfig = try #require(ClaudeProvider.parseLocalConfig(try json("""
+        {"oauthAccount": {
+          "accountUuid": "acct-1",
+          "emailAddress": "me@example.com",
+          "organizationType": "claude_pro",
+          "organizationRateLimitTier": "default_claude_ai",
+          "userRateLimitTier": null
+        }}
+        """)))
+        let updated = ClaudeProvider.applying(matchingConfig, to: staleKeychain)
+        #expect(updated.plan == "Pro")
+        #expect(updated.email == "me@example.com")
+
+        let otherAccountConfig = try #require(ClaudeProvider.parseLocalConfig(try json("""
+        {"oauthAccount": {
+          "accountUuid": "acct-2",
+          "emailAddress": "other@example.com",
+          "organizationType": "claude_pro",
+          "organizationRateLimitTier": "default_claude_ai"
+        }}
+        """)))
+        let unchanged = ClaudeProvider.applying(otherAccountConfig, to: staleKeychain)
+        #expect(unchanged.plan == "Max 5x", "must not apply another account's .claude.json")
+        #expect(unchanged.email == nil)
+
+        let restricted = try #require(ClaudeProvider.parseCredentials(Data("""
+        {"claudeAiOauth": {"accessToken": "tok", "scopes": ["user:inference"]}}
+        """.utf8)))
+        #expect(!restricted.supportsProfile)
+        #expect(ClaudeProvider.planName(subscription: "pro", tier: "default_claude_max_5x") == "Pro")
+    }
+
     @Test func codexWindowsSortShortestFirst() throws {
         let fetchedAt = Date(timeIntervalSince1970: 1_800_000_000)
         let snapshot = try CodexProvider.parseUsage(try json("""
@@ -330,6 +442,25 @@ import Testing
         }
         #expect(try json(#"{"t":"not-a-date"}"#)["t"].isoDate == nil)
         #expect(try json(#"{"t":""}"#)["t"].isoDate == nil)
+    }
+
+    @Test func codexUsageURLEnforcesHTTPSAndSectionBoundaries() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "CodexConfigTest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let config = dir.appending(path: "config.toml")
+
+        // Single-quoted HTTPS base URL at root level is accepted.
+        try "chatgpt_base_url = 'https://custom.chatgpt.example/backend-api/'\n".write(to: config, atomically: true, encoding: .utf8)
+        #expect(CodexProvider.usageURL(in: dir).absoluteString == "https://custom.chatgpt.example/backend-api/wham/usage")
+
+        // Plain HTTP remote host is rejected in favor of default HTTPS.
+        try "chatgpt_base_url = \"http://evil.example/backend-api\"\n".write(to: config, atomically: true, encoding: .utf8)
+        #expect(CodexProvider.usageURL(in: dir).absoluteString == "https://chatgpt.com/backend-api/wham/usage")
+
+        // Key inside a TOML [section] does not override the root-level base URL.
+        try "[profiles.other]\nchatgpt_base_url = \"https://other.example/backend-api\"\n".write(to: config, atomically: true, encoding: .utf8)
+        #expect(CodexProvider.usageURL(in: dir).absoluteString == "https://chatgpt.com/backend-api/wham/usage")
     }
 }
 

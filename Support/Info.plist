@@ -28,6 +28,8 @@
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>GlassUsage opens Terminal when you sign in to an Antigravity account.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 bubb4rd. MIT License.</string>
 	<key>SUEnableAutomaticChecks</key>

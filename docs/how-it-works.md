@@ -6,9 +6,9 @@ GlassUsage has no account or server of its own. It reads what Claude Code, Codex
 
 | Provider | Endpoint | Credentials |
 | --- | --- | --- |
-| Claude | `GET api.anthropic.com/api/oauth/usage` | Claude Code's Keychain item `Claude Code-credentials` (read through `/usr/bin/security`), falling back to `~/.claude/.credentials.json` |
+| Claude | `GET api.anthropic.com/api/oauth/usage` (and `/api/oauth/profile` for the current plan) | Claude Code's Keychain item `Claude Code-credentials` (read through `/usr/bin/security`), falling back to `~/.claude/.credentials.json` |
 | Codex | `GET chatgpt.com/backend-api/wham/usage` | `~/.codex/auth.json` (`$CODEX_HOME` and `chatgpt_base_url` are honored) |
-| Antigravity | `agy -p /usage --output-format json` | The Antigravity CLI's own sign-in; GlassUsage never sees it |
+| Antigravity | `agy -p /usage --output-format json` (and `agy acp` for the current plan) | The Antigravity CLI's own sign-in; GlassUsage never sees it |
 | Muse Code | `muse usage --json` (with `MUSE_NO_AUTO_UPDATE=1`) | The Muse Code CLI's own sign-in; GlassUsage never sees it |
 
 - GlassUsage only reads these credentials. It never stores, refreshes or rewrites them.
