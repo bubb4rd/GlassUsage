@@ -17,6 +17,9 @@ final class StatusItemController: NSObject {
     private var hoverOpenTask: Task<Void, Never>?
     private var deferredRefreshTask: Task<Void, Never>?
     private var leaveWatch: Timer?
+    private var statusRefreshTimer: Timer?
+    private var notificationTokens: [NSObjectProtocol] = []
+    private weak var observedStatusWindow: NSWindow?
     private var pointerLeftAt: CFTimeInterval?
     /// The countdown starts only once the pointer has been near the panel, so a panel opened without it
     /// (VoiceOver, keyboard, "Settings…" from the menu) doesn't close before the pointer gets there.
@@ -59,11 +62,47 @@ final class StatusItemController: NSObject {
             hoverTracker = tracker
         }
         observeStore()
+        // Track screen configuration changes and status-window geometry so the overflow warning and max panel height stay current.
+        notificationTokens.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkItemFits()
+                self?.updateMaxContentHeight()
+            }
+        })
+        attachStatusWindowObserversIfNeeded()
+    }
+
+    func shutdown() {
+        hoverOpenTask?.cancel()
+        deferredRefreshTask?.cancel()
+        stopLeaveWatch()
+        statusRefreshTimer?.invalidate()
+        statusRefreshTimer = nil
+        removeMonitors()
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        notificationTokens.removeAll()
+    }
+
+    func showPanelFromExternalTrigger() {
+        if panel.isPresented {
+            panel.makeKey()
+        } else {
+            showPanel(byHover: false)
+        }
+    }
+
+    private func attachStatusWindowObserversIfNeeded() {
+        guard let window = statusItem.button?.window, observedStatusWindow !== window else { return }
+        observedStatusWindow = window
         // macOS drops status items that don't fit beside the notch without telling the app; Settings warns instead.
         for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMoveNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: statusItem.button?.window, queue: .main) { [weak self] _ in
+            notificationTokens.append(NotificationCenter.default.addObserver(
+                forName: name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.checkItemFits() }
-            }
+            })
         }
     }
 
@@ -77,9 +116,10 @@ final class StatusItemController: NSObject {
         }
     }
 
-    private func updateButton() {
+    private func updateButton(now: Date = .now) {
         guard let button = statusItem.button else { return }
-        let icons = store.menuBarIcons()
+        attachStatusWindowObserversIfNeeded()
+        let icons = store.menuBarIcons(now: now)
         if icons != lastRenderedIcons {
             lastRenderedIcons = icons
             let description = StatusIcon.description(icons)
@@ -93,6 +133,36 @@ final class StatusItemController: NSObject {
         if button.toolTip != nextTooltip {
             button.toolTip = nextTooltip
         }
+        scheduleNextStatusRefresh(for: icons, now: now)
+    }
+
+    /// Fires a single lightweight wall-clock timer at the earliest upcoming window reset or 30-minute staleness
+    /// boundary so menu bar rings zero out on reset and dim when stale even when offline.
+    private func scheduleNextStatusRefresh(for icons: [ResolvedIcon], now: Date) {
+        statusRefreshTimer?.invalidate()
+        statusRefreshTimer = nil
+        var earliest: Date?
+        for ring in icons.flatMap(\.rings) {
+            if let reset = ring.window?.resetsAt, reset > now {
+                earliest = earliest.map { min($0, reset) } ?? reset
+            }
+            if !ring.dimmed,
+               let accountID = ring.source.accountID ?? store.settings.accounts(for: ring.source.provider).first?.id,
+               let fetchedAt = store.states[accountID]?.snapshot?.fetchedAt {
+                let staleAt = fetchedAt.addingTimeInterval(StatusIcon.staleAfter)
+                if staleAt > now {
+                    earliest = earliest.map { min($0, staleAt) } ?? staleAt
+                }
+            }
+        }
+        guard let earliest else { return }
+        let delay = max(1, earliest.timeIntervalSince(now) + 1)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateButton(now: .now) }
+        }
+        timer.tolerance = min(5, delay * 0.1)
+        RunLoop.main.add(timer, forMode: .common)
+        statusRefreshTimer = timer
     }
 
     /// Whether macOS shows the item: one that doesn't fit is either not drawn or left under the notch.
@@ -106,7 +176,8 @@ final class StatusItemController: NSObject {
     }
 
     @objc private func statusItemClicked() {
-        if NSApp.currentEvent?.type == .rightMouseUp {
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
             showContextMenu()
             return
         }
@@ -139,7 +210,7 @@ final class StatusItemController: NSObject {
         statusItem.menu = nil
     }
 
-    @objc private func refreshNow() { Task { await store.refresh() } }
+    @objc private func refreshNow() { Task { await store.refresh(force: true) } }
 
     @objc private func checkForUpdates() { updater.checkForUpdates() }
 
@@ -172,16 +243,18 @@ final class StatusItemController: NSObject {
         stopLeaveWatch()
         pointerLeftAt = nil
         pointerHasBeenNear = false
-        leaveWatch = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkPointer() }
         }
+        timer.tolerance = 0.02
+        leaveWatch = timer
     }
 
     private func checkPointer() {
         guard panel.isPresented else { return stopLeaveWatch() }
         // A held button is a drag (or a click) in progress; closing mid-drag would drop it.
-        // While a folder picker sheet/panel is open, keep GlassPanel alive underneath.
-        if panelModel.isModalOpen || pointerIsNearPanel() || NSEvent.pressedMouseButtons != 0 {
+        // While a folder picker sheet/panel is open or the user is typing in a TextField, keep GlassPanel alive.
+        if panelModel.isModalOpen || panel.firstResponder is NSTextView || pointerIsNearPanel() || NSEvent.pressedMouseButtons != 0 {
             pointerHasBeenNear = true
             pointerLeftAt = nil
         } else if !pointerHasBeenNear {
@@ -199,7 +272,9 @@ final class StatusItemController: NSObject {
     private func pointerIsNearPanel() -> Bool {
         let pointer = NSEvent.mouseLocation
         let margin = Self.leaveMargin
-        if panel.frame.union(statusButtonScreenRect()).insetBy(dx: -margin, dy: -margin).contains(pointer) { return true }
+        let buttonRect = statusButtonScreenRect()
+        let baseRect = buttonRect.isEmpty ? panel.frame : panel.frame.union(buttonRect)
+        if baseRect.insetBy(dx: -margin, dy: -margin).contains(pointer) { return true }
         return NSApp.windows.contains {
             $0.isVisible && $0.level >= panel.level && $0.frame.insetBy(dx: -margin, dy: -margin).contains(pointer)
         }
@@ -217,11 +292,25 @@ final class StatusItemController: NSObject {
         return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
+    private func updateMaxContentHeight() {
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        guard let visible = screen?.visibleFrame, visible.height > 0 else { return }
+        let next = max(visible.height - 24, 280)
+        if abs(panelModel.maxContentHeight - next) > 1 {
+            panelModel.maxContentHeight = next
+        }
+    }
+
     /// `settings` opens on Settings, otherwise on the usage page: a panel reopened mid-fade skips the close's
     /// reset and would otherwise come back on whatever page it closed on.
     private func showPanel(byHover: Bool, settings: Bool = false) {
+        updateMaxContentHeight()
         let buttonRect = statusButtonScreenRect()
-        anchor = NSPoint(x: buttonRect.midX, y: buttonRect.minY - 6)
+        if !buttonRect.isEmpty {
+            anchor = NSPoint(x: buttonRect.midX, y: buttonRect.minY - 6)
+        } else if let visible = NSScreen.main?.visibleFrame {
+            anchor = NSPoint(x: visible.maxX - 200, y: visible.maxY - 6)
+        }
         openedByHover = byHover
         panelModel.showingSettings = settings
         layoutPanel(size: panel.idealContentSize())
@@ -255,15 +344,17 @@ final class StatusItemController: NSObject {
                 self.panel.makeKey()
             }
             guard event.type == .keyDown, !self.panelModel.isModalOpen else { return event }
-            if event.keyCode == 53 { // Escape: leave TextField first, then Settings, then close.
+            if event.keyCode == 53 { // Escape: leave TextField or popover first, then Settings, then close.
                 if self.panel.firstResponder is NSTextView { return event }
+                if self.panel.childWindows?.contains(where: \.isVisible) == true { return event }
                 if self.panelModel.showingSettings { self.panelModel.showingSettings = false } else { self.hidePanel() }
                 return nil
             }
-            guard event.modifierFlags.contains(.command) else { return event }
-            switch event.charactersIgnoringModifiers {
-            case "r": Task { await self.store.refresh() }
-            case ",": self.panelModel.showingSettings = true
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard modifiers == .command else { return event }
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "r": Task { await self.store.refresh(force: true) }
+            case ",": self.panelModel.showingSettings.toggle()
             case "q": NSApp.terminate(nil)
             default: return event
             }
@@ -297,6 +388,10 @@ final class StatusItemController: NSObject {
     private func layoutPanel(size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
         panel.contentSizeHint = size
+        let buttonRect = statusButtonScreenRect()
+        if !buttonRect.isEmpty {
+            anchor = NSPoint(x: buttonRect.midX, y: buttonRect.minY - 6)
+        }
         let screen = statusItem.button?.window?.screen ?? NSScreen.main
         panel.place(contentSize: size, centerX: anchor.x, top: anchor.y, within: screen?.visibleFrame ?? .zero,
                     animated: panel.isVisible)
@@ -314,6 +409,8 @@ final class PanelModel {
     var menuBarItemHidden = false
     /// True while Settings is presenting an `NSOpenPanel` so the panel doesn't auto-dismiss behind it.
     var isModalOpen = false
+    /// Maximum height the panel content may occupy on the current display before scrolling vertically.
+    var maxContentHeight: CGFloat = 760
 }
 
 private final class HoverTracker: NSResponder {

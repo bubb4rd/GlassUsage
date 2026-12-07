@@ -45,7 +45,7 @@ final class GlassPanel: NSPanel {
         container.wantsLayer = true
         container.frame = NSRect(origin: .zero, size: contentSizeHint)
         glass.frame = restingGlassFrame(for: container.bounds.size)
-        glass.autoresizingMask = [.width, .height]
+        glass.autoresizingMask = []
         container.addSubview(glass)
 
         clipView.frame = glass.bounds
@@ -87,17 +87,29 @@ final class GlassPanel: NSPanel {
     /// kept inside `bounds`. `animated` grows or shrinks it from the top edge.
     func place(contentSize: CGSize, centerX: CGFloat, top: CGFloat, within bounds: NSRect, animated: Bool) {
         let insets = Self.shadowInsets
+        let clampedHeight: CGFloat
         var glassX = centerX - contentSize.width / 2
-        glassX = min(max(glassX, bounds.minX + 8), bounds.maxX - contentSize.width - 8)
-        let frame = NSRect(x: glassX - insets.left, y: top - contentSize.height - insets.bottom,
+        var glassY: CGFloat
+        if bounds.width > 0 && bounds.height > 0 {
+            clampedHeight = min(contentSize.height, max(bounds.height - 16, 200))
+            let minX = bounds.minX + 8
+            let maxX = max(minX, bounds.maxX - contentSize.width - 8)
+            glassX = min(max(glassX, minX), maxX)
+            glassY = max(bounds.minY + 8, top - clampedHeight)
+        } else {
+            clampedHeight = contentSize.height
+            glassY = top - clampedHeight
+        }
+        let frame = NSRect(x: glassX - insets.left, y: glassY - insets.bottom,
                            width: contentSize.width + insets.left + insets.right,
-                           height: contentSize.height + insets.top + insets.bottom)
+                           height: clampedHeight + insets.top + insets.bottom)
         // Skip duplicate size reports (e.g. from SwiftUI during the open unroll) so they don't
         // stomp the in-flight presentation animation.
         guard frame != restingFrame else { return }
         restingFrame = frame
         let targetGlass = restingGlassFrame(for: frame.size)
-        guard animated, frame != self.frame else {
+        let shouldAnimate = animated && frame != self.frame && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard shouldAnimate else {
             setFrame(frame, display: true)
             glass.frame = targetGlass
             syncHostingFrame(for: targetGlass.size)
@@ -119,6 +131,7 @@ final class GlassPanel: NSPanel {
     /// resizes and SwiftUI relayouts). Closing folds it back up as it fades. Reduce Motion keeps only the fades.
     func present(takeFocus: Bool) {
         isPresented = true
+        cursorTracker.isActive = true
         presentation += 1
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let targetGlass = restingGlassFrame(for: restingFrame.size)
@@ -142,8 +155,9 @@ final class GlassPanel: NSPanel {
 
     func dismiss(completion: @escaping @MainActor () -> Void) {
         isPresented = false
-        PanelCursor.pointerInside = false
+        cursorTracker.isActive = false
         cursorTracker.stop()
+        PanelCursor.reset()
         let shown = presentation
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let foldedGlass = foldedGlassFrame(for: restingFrame.size)
@@ -194,6 +208,7 @@ private final class CursorTracker: NSResponder {
     private static let fastInterval: TimeInterval = 0.004
     private static let slowInterval: TimeInterval = 0.016
 
+    var isActive = false
     private var timer: Timer?
     private var isFastPhase = false
     private var fastUntil: CFTimeInterval = 0
@@ -207,6 +222,7 @@ private final class CursorTracker: NSResponder {
     }
 
     private func moved() {
+        guard isActive else { return }
         PanelCursor.pointerInside = true
         let now = CACurrentMediaTime()
         fastUntil = now + Self.fastPhase
@@ -229,7 +245,7 @@ private final class CursorTracker: NSResponder {
 
     private func reassert() {
         let now = CACurrentMediaTime()
-        guard PanelCursor.pointerInside, now < holdUntil else { return stop() }
+        guard isActive, PanelCursor.pointerInside, now < holdUntil else { return stop() }
         PanelCursor.apply()
         if isFastPhase, now >= fastUntil {
             schedule(interval: Self.slowInterval, fast: false)

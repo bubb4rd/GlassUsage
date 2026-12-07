@@ -21,6 +21,11 @@ enum PanelCursor {
         (hoveredControls > 0 ? NSCursor.pointingHand : NSCursor.arrow).set()
     }
 
+    static func reset() {
+        pointerInside = false
+        hoveredControls = 0
+    }
+
     /// AppKit only lets the active app set the cursor. This WindowServer connection property (private, and what
     /// other non-activating overlays use) lets GlassUsage set it from the background. Looked up at runtime, so if
     /// it ever goes away the panel just keeps the cursor of the app underneath.
@@ -48,13 +53,13 @@ private struct PointingHand: ViewModifier {
             .onHover { inside in
                 guard inside != hovering else { return }
                 hovering = inside
-                PanelCursor.hoveredControls += inside ? 1 : -1
+                PanelCursor.hoveredControls = max(0, PanelCursor.hoveredControls + (inside ? 1 : -1))
             }
             // A control can go while under the pointer (Settings swaps the whole panel) without a hover exit.
             .onDisappear {
                 guard hovering else { return }
                 hovering = false
-                PanelCursor.hoveredControls -= 1
+                PanelCursor.hoveredControls = max(0, PanelCursor.hoveredControls - 1)
             }
     }
 }

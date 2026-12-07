@@ -18,7 +18,20 @@ enum StatusIcon {
         let inner: Ring?
     }
 
+    private struct ImageKey: Hashable {
+        let parts: [IconPart]
+        let accessibility: String
+        struct IconPart: Hashable {
+            let outer: Ring
+            let inner: Ring?
+            let text: String?
+        }
+    }
+
     private static var glyphCache: [GlyphKey: NSImage] = [:]
+    private static var imageCache: [ImageKey: NSImage] = [:]
+    private static let maxGlyphCache = 64
+    private static let maxImageCache = 32
 
     private static let glyphSize: CGFloat = 16
     private static let lineWidth: CGFloat = 2.2
@@ -28,11 +41,21 @@ enum StatusIcon {
 
     /// The whole item: `icons` left to right, each followed by its percentage.
     static func image(_ icons: [ResolvedIcon]) -> NSImage {
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-        let parts = icons.map { icon -> (outer: Ring, inner: Ring?, text: NSAttributedString?) in
+        let accessibility = description(icons).joined(separator: "; ")
+        let keyParts = icons.map { icon -> ImageKey.IconPart in
             let rings = icon.rings.map { Ring(fraction: $0.window?.fraction, dimmed: $0.dimmed) }
-            return (rings.first ?? Ring(fraction: nil, dimmed: true), rings.count > 1 ? rings[1] : nil,
-                    icon.percentText.map { NSAttributedString(string: $0, attributes: attributes) })
+            return ImageKey.IconPart(
+                outer: rings.first ?? Ring(fraction: nil, dimmed: true),
+                inner: rings.count > 1 ? rings[1] : nil,
+                text: icon.percentText
+            )
+        }
+        let cacheKey = ImageKey(parts: keyParts, accessibility: accessibility)
+        if let cached = imageCache[cacheKey] { return cached }
+
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+        let parts = keyParts.map { part -> (outer: Ring, inner: Ring?, text: NSAttributedString?) in
+            (part.outer, part.inner, part.text.map { NSAttributedString(string: $0, attributes: attributes) })
         }
         let widths = parts.map { glyphSize + ($0.text.map { textGap + ceil($0.size().width) } ?? 0) }
         let size = NSSize(width: max(widths.reduce(0, +) + iconGap * CGFloat(max(parts.count - 1, 0)), glyphSize),
@@ -51,7 +74,9 @@ enum StatusIcon {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = description(icons).joined(separator: "; ")
+        image.accessibilityDescription = accessibility
+        if imageCache.count >= maxImageCache { imageCache.removeAll(keepingCapacity: true) }
+        imageCache[cacheKey] = image
         return image
     }
 
@@ -64,6 +89,7 @@ enum StatusIcon {
             return true
         }
         image.isTemplate = true
+        if glyphCache.count >= maxGlyphCache { glyphCache.removeAll(keepingCapacity: true) }
         glyphCache[key] = image
         return image
     }
@@ -94,15 +120,21 @@ enum StatusIcon {
     /// One line per icon naming what each ring reads, for the tooltip and VoiceOver: "Claude: Weekly 62% · Session 34%",
     /// or "Claude (Work): Weekly 62% · Claude (Personal): Weekly 28%" when rings read different accounts or providers.
     static func description(_ icons: [ResolvedIcon]) -> [String] {
-        icons.map { icon in
+        struct HeaderIdentity: Equatable {
+            let provider: ProviderID
+            let accountID: String?
+            let header: String
+        }
+        return icons.map { icon in
             guard !icon.rings.isEmpty else { return "\(icon.icon.outer.provider.displayName): no reading" }
             var line = ""
-            var lastHeader: String?
+            var lastIdentity: HeaderIdentity?
             for ring in icon.rings {
                 let header = ring.accountLabel.map { "\(ring.source.provider.displayName) (\($0))" }
                     ?? ring.source.provider.displayName
-                if header != lastHeader {
-                    lastHeader = header
+                let identity = HeaderIdentity(provider: ring.source.provider, accountID: ring.source.accountID, header: header)
+                if identity != lastIdentity {
+                    lastIdentity = identity
                     line += (line.isEmpty ? "" : " · ") + "\(header): "
                 } else if ring.window == nil {
                     // Both rings of a provider without a reading say so once.
