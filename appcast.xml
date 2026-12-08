@@ -3,13 +3,13 @@
   <channel>
     <title>GlassUsage</title>
     <item>
-      <title>Version 1.7.1</title>
-      <pubDate>Mon, 30 Nov 2026 18:30:40 -0600</pubDate>
-      <sparkle:version>34</sparkle:version>
-      <sparkle:shortVersionString>1.7.1</sparkle:shortVersionString>
+      <title>Version 1.8.0</title>
+      <pubDate>Mon, 07 Dec 2026 19:24:24 -0600</pubDate>
+      <sparkle:version>35</sparkle:version>
+      <sparkle:shortVersionString>1.8.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <sparkle:fullReleaseNotesLink>https://github.com/bubb4rd/GlassUsage/releases/tag/v1.7.1</sparkle:fullReleaseNotesLink>
-      <enclosure url="https://github.com/bubb4rd/GlassUsage/releases/download/v1.7.1/GlassUsage-1.7.1.zip" sparkle:edSignature="BDiRPiWV7U3o9negpD5Dn0qqEXHluLWuDLzh2rftJ7GsuGvoeAuKaJfIz3zoAtkjGdo3YlraQqDdqVCTuJ0yAQ==" length="5321768" type="application/octet-stream"/>
+      <sparkle:fullReleaseNotesLink>https://github.com/bubb4rd/GlassUsage/releases/tag/v1.8.0</sparkle:fullReleaseNotesLink>
+      <enclosure url="https://github.com/bubb4rd/GlassUsage/releases/download/v1.8.0/GlassUsage-1.8.0.zip" sparkle:edSignature="A2Tbq/A9wPdYidKkGXwHHmL7PnMvaxvoTa3rDpVZvGTigpWUvc+/wZDzfoginE7yClB4M9UkxYO+qA0a9wocDg==" length="5723610" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>
