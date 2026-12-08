@@ -21,18 +21,31 @@ struct MenuBarSection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let tracked = store.settings.enabledProviders
+        @Bindable var settings = store.settings
+        let tracked = settings.enabledProviders
         if tracked.isEmpty {
-            Text("Turn on a provider")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.tertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
+            HStack(spacing: 0) {
+                Text("Turn on a provider")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                SettingsVerticalDivider()
+                hoverCell(isOn: $settings.openOnHover)
+            }
+            .fixedSize(horizontal: false, vertical: true)
         } else {
             ringTiles(tracked: tracked)
-            SettingsDivider()
-            ringButtons(tracked: tracked)
+            SettingsDivider(inset: 0)
+            HStack(spacing: 0) {
+                ringButtons(tracked: tracked)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                SettingsVerticalDivider()
+                hoverCell(isOn: $settings.openOnHover)
+            }
+            .fixedSize(horizontal: false, vertical: true)
             if menuBarHidden {
+                SettingsDivider(inset: 0)
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
@@ -45,7 +58,7 @@ struct MenuBarSection: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .padding(.vertical, 9)
                 .transition(.opacity)
                 .accessibilityElement(children: .combine)
             }
@@ -53,6 +66,20 @@ struct MenuBarSection: View {
                 ringInspector(tracked: tracked, icon: picked.icon, slot: picked.slot, showsSlotPicker: picked.isMixed)
             }
         }
+    }
+
+    private func hoverCell(isOn: Binding<Bool>) -> some View {
+        VStack(spacing: 3) {
+            Text("Hover")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            Toggle("Open on hover", isOn: isOn)
+                .labelsHidden()
+                .pointingHand()
+        }
+        .frame(width: 66)
+        .padding(.vertical, 6)
+        .help("Peek at usage by hovering the menu bar icon, in addition to clicking")
     }
 
     /// The selection fitted to `layout`: with one icon a ring of it, with several an icon (plus a slot when its
@@ -255,7 +282,7 @@ struct MenuBarSection: View {
             let groups = resolvedState.snapshot?.groups ?? []
 
             if showsSlotPicker, let slot {
-                SettingsDivider()
+                SettingsDivider(inset: 0)
                 SettingsRow("Ring") {
                     PillPicker(options: [(RingSlot.outer, "Outer"), (.inner, "Inner")], selection: Binding(
                         get: { slot },
@@ -263,7 +290,7 @@ struct MenuBarSection: View {
                 }
                 .help("This icon's outer and inner rings track different sources; pick which ring to edit")
             }
-            SettingsDivider()
+            SettingsDivider(inset: showsSlotPicker ? 12 : 0)
             SettingsRow("Provider") {
                 HStack(spacing: 4) {
                     ForEach(tracked) { provider in

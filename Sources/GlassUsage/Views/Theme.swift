@@ -36,19 +36,19 @@ enum Theme {
     }
 
     private static let palettes: [SpendColors: [ProviderID: NSColor]] = [
-        .catppuccin: palette((0xFE640B, 0xFAB387), (0x40A02B, 0xA6E3A1), (0x209FB5, 0x74C7EC), (0x8839EF, 0xCBA6F7)),
-        .neon: palette((0xE2580F, 0xFF7A3D), (0x2563EB, 0x4C8DFF), (0x0891B2, 0x2ED3F0), (0xD12677, 0xFF4FB0)),
-        .pantone: palette((0xF2584A, 0xFF8478), (0x0F4C81, 0x5B95D6), (0x6E9A35, 0xA3CC5E), (0xBB2649, 0xE04A72)),
-        .memphis: palette((0xE0A800, 0xFFD100), (0x3347E6, 0x6B7BFF), (0x009A92, 0x20D6CB), (0xE8378C, 0xFF5CA8)),
-        .matisse: palette((0xE5532C, 0xFF7A55), (0xD9A400, 0xFFD54A), (0x1F3FA8, 0x5B7CF0), (0x2F8A4A, 0x4CC170)),
-        .acid: palette((0xE04000, 0xFF5A1F), (0x6F9000, 0xC6FF00), (0x0092B0, 0x00E5FF), (0x5A12E0, 0x8F4DFF)),
+        .catppuccin: palette((0xFE640B, 0xFAB387), (0x40A02B, 0xA6E3A1), (0x209FB5, 0x74C7EC)),
+        .neon: palette((0xE2580F, 0xFF7A3D), (0x2563EB, 0x4C8DFF), (0x0891B2, 0x2ED3F0)),
+        .pantone: palette((0xF2584A, 0xFF8478), (0x0F4C81, 0x5B95D6), (0x6E9A35, 0xA3CC5E)),
+        .memphis: palette((0xE0A800, 0xFFD100), (0x3347E6, 0x6B7BFF), (0x009A92, 0x20D6CB)),
+        .matisse: palette((0xE5532C, 0xFF7A55), (0xD9A400, 0xFFD54A), (0x1F3FA8, 0x5B7CF0)),
+        .acid: palette((0xE04000, 0xFF5A1F), (0x6F9000, 0xC6FF00), (0x0092B0, 0x00E5FF)),
     ]
 
     /// (light, dark) per provider.
-    private static func palette(_ claude: (UInt32, UInt32), _ codex: (UInt32, UInt32), _ antigravity: (UInt32, UInt32),
-                                _ muse: (UInt32, UInt32)) -> [ProviderID: NSColor] {
+    private static func palette(_ claude: (UInt32, UInt32), _ codex: (UInt32, UInt32),
+                                _ antigravity: (UInt32, UInt32)) -> [ProviderID: NSColor] {
         [.claude: dynamicNS(claude.0, claude.1), .codex: dynamicNS(codex.0, codex.1),
-         .antigravity: dynamicNS(antigravity.0, antigravity.1), .muse: dynamicNS(muse.0, muse.1)]
+         .antigravity: dynamicNS(antigravity.0, antigravity.1)]
     }
 
     /// Ordered by severity, so `max` picks the worse of two.
@@ -224,13 +224,16 @@ struct IconButton: View {
 struct PillPicker<Value: Hashable, Icon: View>: View {
     let options: [(value: Value, label: String)]
     @Binding var selection: Value
+    let compact: Bool
     let icon: (Value) -> Icon
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(options: [(value: Value, label: String)], selection: Binding<Value>, @ViewBuilder icon: @escaping (Value) -> Icon) {
+    init(options: [(value: Value, label: String)], selection: Binding<Value>, compact: Bool = false,
+         @ViewBuilder icon: @escaping (Value) -> Icon) {
         self.options = options
         _selection = selection
+        self.compact = compact
         self.icon = icon
     }
 
@@ -239,13 +242,14 @@ struct PillPicker<Value: Hashable, Icon: View>: View {
             ForEach(options, id: \.value) { option in
                 let selected = option.value == selection
                 Button { selection = option.value } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: compact ? 3 : 4) {
                         icon(option.value)
                         Text(option.label)
+                            .lineLimit(1)
                     }
-                    .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                    .font(.system(size: compact ? 11 : 11.5, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? .primary : .secondary)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, compact ? 6 : 9)
                     .frame(height: 22)
                     .background {
                         if selected {
@@ -268,8 +272,8 @@ struct PillPicker<Value: Hashable, Icon: View>: View {
 }
 
 extension PillPicker where Icon == EmptyView {
-    init(options: [(value: Value, label: String)], selection: Binding<Value>) {
-        self.init(options: options, selection: selection) { _ in EmptyView() }
+    init(options: [(value: Value, label: String)], selection: Binding<Value>, compact: Bool = false) {
+        self.init(options: options, selection: selection, compact: compact) { _ in EmptyView() }
     }
 }
 

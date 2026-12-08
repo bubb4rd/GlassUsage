@@ -62,9 +62,16 @@ nonisolated enum AntigravityLogs {
         var records: [Record]
         var at: Date?
         var lastStepIndex: Int?
+        /// The `gen_metadata.idx` a step belongs to (from `steps.metadata` field 20.3; 0 when omitted in proto3).
+        var generationIndex: Int? = nil
         /// The row's own model, for naming model-less records elsewhere in the conversation.
         var modelID: Int
         var model: String?
+    }
+
+    private struct GenerationTokenKey: Hashable {
+        let generationIndex: Int64
+        let tokens: TokenCounts
     }
 
     static func entries(in url: URL) -> [UsageEntry] {
@@ -129,25 +136,74 @@ nonisolated enum AntigravityLogs {
             if let model = metadata.model, models[metadata.modelID] == nil { models[metadata.modelID] = model }
         }
 
+        // Map each generation index to its resolved model, and remember the conversation's sole model
+        // (if any) so model-less checkpoint/compaction steps (`step_type = 23`) resolve cleanly.
+        var genModels: [Int64: String] = [:]
+        var distinctModels = Set<String>()
+        for (idx, metadata) in generations {
+            if let model = metadata.model ?? models[metadata.modelID] {
+                genModels[idx] = model
+                distinctModels.insert(model)
+            }
+        }
+        for (_, metadata) in steps {
+            if let model = metadata.model ?? models[metadata.modelID] {
+                distinctModels.insert(model)
+            }
+        }
+        let soleConversationModel = distinctModels.count == 1 ? distinctModels.first : nil
+
         let conversation = url.deletingPathExtension().lastPathComponent
         var seen = Set<String>()
+        var genTokenCounts: [GenerationTokenKey: Int] = [:]
         var entries: [UsageEntry] = []
         // Generations first: they name the model where steps from the Antigravity CLI don't.
-        for (source, rows) in [("gen", generations), ("step", steps)] {
-            for (idx, metadata) in rows {
-                var at = metadata.at
-                if at == nil, let last = metadata.lastStepIndex.map(Int64.init) {
-                    at = (stepTimes[last + 1] ?? nil) ?? (stepTimes[last] ?? nil)
+        for (idx, metadata) in generations {
+            var at = metadata.at
+            if at == nil, let last = metadata.lastStepIndex.map(Int64.init) {
+                at = (stepTimes[last + 1] ?? nil) ?? (stepTimes[last] ?? nil)
+            }
+            for (attempt, record) in metadata.records.enumerated() {
+                let key = "agy:" + (record.id ?? "\(conversation):gen:\(idx):\(attempt)")
+                guard seen.insert(key).inserted else { continue }
+                if record.id == nil {
+                    genTokenCounts[GenerationTokenKey(generationIndex: idx, tokens: record.tokens), default: 0] += 1
                 }
-                for (attempt, record) in metadata.records.enumerated() {
-                    let key = "agy:" + (record.id ?? "\(conversation):\(source):\(idx):\(attempt)")
-                    guard seen.insert(key).inserted else { continue }
-                    let model = record.model ?? models[record.modelID]
-                        ?? (record.modelID > 0 ? "antigravity-model-\(record.modelID)" : "antigravity")
-                    entries.append(UsageEntry(key: key, at: at ?? conversationTime, provider: .antigravity,
-                                              source: .antigravity, model: model, tokens: record.tokens,
-                                              cacheWrite1h: 0, recordedCost: nil, project: project))
+                let model = record.model ?? models[record.modelID]
+                    ?? (record.modelID > 0 ? "antigravity-model-\(record.modelID)" : "antigravity")
+                entries.append(UsageEntry(key: key, at: at ?? conversationTime, provider: .antigravity,
+                                          source: .antigravity, model: model, tokens: record.tokens,
+                                          cacheWrite1h: 0, recordedCost: nil, project: project))
+            }
+        }
+
+        var lastStepModel: String?
+        for (idx, metadata) in steps {
+            if let stepModel = metadata.model ?? models[metadata.modelID] {
+                lastStepModel = stepModel
+            }
+            for (attempt, record) in metadata.records.enumerated() {
+                if record.id == nil, let genIdx = metadata.generationIndex.map(Int64.init) {
+                    let tokenKey = GenerationTokenKey(generationIndex: genIdx, tokens: record.tokens)
+                    if let remaining = genTokenCounts[tokenKey], remaining > 0 {
+                        genTokenCounts[tokenKey] = remaining - 1
+                        continue
+                    }
                 }
+                let key = "agy:" + (record.id ?? "\(conversation):step:\(idx):\(attempt)")
+                guard seen.insert(key).inserted else { continue }
+                var model = record.model ?? models[record.modelID]
+                if model == nil && record.modelID == 0 {
+                    // Compaction/checkpoint steps omit model metadata but reuse the surrounding turn's KV cache.
+                    if let genIdx = metadata.generationIndex.map(Int64.init) {
+                        model = genModels[genIdx] ?? genModels[genIdx - 1]
+                    }
+                    model = model ?? lastStepModel ?? soleConversationModel
+                }
+                let resolvedModel = model ?? (record.modelID > 0 ? "antigravity-model-\(record.modelID)" : "antigravity")
+                entries.append(UsageEntry(key: key, at: metadata.at ?? conversationTime, provider: .antigravity,
+                                          source: .antigravity, model: resolvedModel, tokens: record.tokens,
+                                          cacheWrite1h: 0, recordedCost: nil, project: project))
             }
         }
         return entries
@@ -267,15 +323,20 @@ nonisolated enum AntigravityLogs {
         var usageBlobs: [ArraySlice<UInt8>] = []
         var retryBlobs: [ArraySlice<UInt8>] = []
         var infoBlob: ArraySlice<UInt8>?
+        var linkBlob: ArraySlice<UInt8>?
+        var stepModelID = 0
+        var modelWrapperBlob: ArraySlice<UInt8>?
 
         ProtoMessage(blob).forEach { field, value in
-            guard case .bytes(let b) = value else { return }
-            switch field {
-            case 1: time1 = b
-            case 8: time8 = b
-            case 9: usageBlobs.append(b)
-            case 24: infoBlob = b
-            case 28: retryBlobs.append(b)
+            switch (field, value) {
+            case (1, .bytes(let b)): time1 = b
+            case (8, .bytes(let b)): time8 = b
+            case (9, .bytes(let b)): usageBlobs.append(b)
+            case (11, .varint(let v)): stepModelID = Int(truncatingIfNeeded: v)
+            case (13, .bytes(let b)): modelWrapperBlob = b
+            case (20, .bytes(let b)): linkBlob = b
+            case (24, .bytes(let b)): infoBlob = b
+            case (28, .bytes(let b)): retryBlobs.append(b)
             default: break
             }
         }
@@ -293,20 +354,21 @@ nonisolated enum AntigravityLogs {
                 }
             }
         }
+        if modelID == 0 {
+            modelID = stepModelID != 0 ? stepModelID : (modelWrapperBlob.map { ProtoMessage($0).int(1) } ?? 0)
+        }
+        let generationIndex = linkBlob.map { ProtoMessage($0).int(3) }
         let idStr = idBytes.flatMap { $0.isEmpty ? nil : String(decoding: $0, as: UTF8.self) }
         let nameStr = nameBytes.flatMap { $0.isEmpty ? nil : String(decoding: $0, as: UTF8.self) }
         let model = cachedModelName(id: idStr, name: nameStr, cache: &nameCache)
         let at = (time8 ?? time1).flatMap { timestamp(ProtoMessage($0)) }
         return Metadata(records: decodeRecords(usageBlobs: usageBlobs, retryBlobs: retryBlobs, modelID: modelID, model: model),
-                        at: at, lastStepIndex: nil, modelID: modelID, model: model)
+                        at: at, lastStepIndex: nil, generationIndex: generationIndex, modelID: modelID, model: model)
     }
 
     private static func decodeRecords(usageBlobs: [ArraySlice<UInt8>], retryBlobs: [ArraySlice<UInt8>],
                                       modelID: Int, model: String?) -> [Record] {
-        var result: [Record] = []
-        result.reserveCapacity(usageBlobs.count + retryBlobs.count)
-
-        func appendUsage(_ slice: ArraySlice<UInt8>) {
+        func parseUsage(_ slice: ArraySlice<UInt8>) -> Record? {
             var usageModel = 0
             var input = 0
             var output3 = 0
@@ -337,24 +399,60 @@ nonisolated enum AntigravityLogs {
             let (partsSum, overflow) = output9.addingReportingOverflow(output10)
             let tokens = TokenCounts(input: input, output: max(output3, overflow ? Int.max : partsSum),
                                      cacheRead: cacheRead, cacheWrite: cacheWrite)
-            guard tokens.total > 0 else { return }
+            guard tokens.total > 0 else { return nil }
             let idSlice = [id11, id12, id7].compactMap { $0 }.first { !$0.isEmpty }
             let id = idSlice.map { String(decoding: $0, as: UTF8.self) }
-            result.append(Record(id: id,
-                                 modelID: usageModel != 0 ? usageModel : modelID,
-                                 model: usageModel == 0 || usageModel == modelID ? model : nil,
-                                 tokens: tokens))
+            return Record(id: id,
+                          modelID: usageModel != 0 ? usageModel : modelID,
+                          model: usageModel == 0 || usageModel == modelID ? model : nil,
+                          tokens: tokens)
         }
 
-        for blob in usageBlobs { appendUsage(blob) }
+        var primary: [Record] = []
+        primary.reserveCapacity(usageBlobs.count)
+        for blob in usageBlobs {
+            if let record = parseUsage(blob) { primary.append(record) }
+        }
+
+        var retries: [Record] = []
+        retries.reserveCapacity(retryBlobs.count)
         for retry in retryBlobs {
             var nested: ArraySlice<UInt8>?
             ProtoMessage(retry).forEach { field, value in
                 if field == 2, case .bytes(let b) = value { nested = b }
             }
-            if let nested { appendUsage(nested) }
+            if let nested, let record = parseUsage(nested) { retries.append(record) }
         }
-        return result
+
+        guard !retries.isEmpty else { return primary }
+        guard let main = primary.last else { return retries }
+
+        // Antigravity stores per-attempt usage in field 17 / 28 alongside the call's total usage in
+        // field 4 / 9: a single attempt duplicates `main`, and multiple attempts sum to `main`.
+        // Older runtimes happened to dedupe via response ID; newer BYOM calls omit response IDs.
+        if retries.count == 1, retries[0].tokens == main.tokens,
+           retries[0].id == nil || main.id == nil || retries[0].id == main.id {
+            let merged = Record(
+                id: main.id ?? retries[0].id,
+                modelID: main.modelID != 0 ? main.modelID : retries[0].modelID,
+                model: main.model ?? retries[0].model,
+                tokens: main.tokens
+            )
+            primary[primary.count - 1] = merged
+            return primary
+        }
+
+        var retrySum = TokenCounts()
+        for record in retries { retrySum += record.tokens }
+        if retries.count > 1, retrySum == main.tokens {
+            return Array(primary.dropLast()) + retries
+        }
+
+        // Distinct billed retries (e.g. T3 Code step-only retries with separate response IDs).
+        let distinctRetries = retries.filter { retry in
+            !(retry.tokens == main.tokens && (retry.id == nil || main.id == nil || retry.id == main.id))
+        }
+        return primary + distinctRetries
     }
 
     /// Prefers a catalog-style id ("gemini-3.8-flash-n") and falls back to the display name

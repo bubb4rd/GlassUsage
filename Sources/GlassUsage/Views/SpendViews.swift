@@ -37,7 +37,7 @@ struct SpendSection: View {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 64)
                 }
             } else if !summary.hasChartUsage {
-                Text("Token counts from Claude Code, Codex CLI, Antigravity, Muse Code and omp logs show up here after your first session.")
+                Text("Token counts from Claude Code, Codex CLI, Antigravity and omp logs show up here after your first session.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -729,7 +729,7 @@ private struct BreakdownRows: View {
                     ForEach(Array(leading.enumerated()), id: \.element.id) { index, model in
                         BreakdownRow(name: model.displayName, tokens: model.tokens.total, cost: model.cost,
                                      fraction: fraction(tokens: model.tokens.total, cost: model.cost),
-                                     byCost: summary.leadsWithCost, help: model.model,
+                                     byCost: summary.leadsWithCost, help: model.helpText,
                                      bar: palette.color(for: model.provider)) {
                             ProviderLogo(provider: model.provider, size: 12)
                         }
@@ -863,7 +863,6 @@ private extension LocalSource {
         case .claudeCode: .claude
         case .codexCLI: .codex
         case .antigravity: .antigravity
-        case .museCode: .muse
         case .omp: nil
         }
     }
@@ -999,26 +998,27 @@ private struct ProviderShareContent: View {
     /// Two providers to a row, each with its color in the bar, its logo and its figure at the end.
     private var legend: some View {
         let rows = stride(from: 0, to: totals.count, by: 2).map { Array(totals[$0..<min($0 + 2, totals.count)]) }
-        return Grid(horizontalSpacing: 12, verticalSpacing: 0) {
+        return Grid(horizontalSpacing: 8, verticalSpacing: 0) {
             ForEach(rows.indices, id: \.self) { row in
                 GridRow {
                     ForEach(rows[row], id: \.provider) { item in
-                        // Tight spacing: with the swatch, "Antigravity" and its figure still fit half the panel.
-                        HStack(spacing: 6) {
+                        // Tight spacing: with the swatch, "Antigravity" and a 6-char figure still fit half the panel.
+                        HStack(spacing: 5) {
                             HStack(spacing: 4) {
                                 RoundedRectangle(cornerRadius: 2)
                                     .fill(palette.color(for: item.provider))
                                     .frame(width: 7, height: 7)
-                                ProviderLogo(provider: item.provider, size: 12).frame(width: 14)
+                                ProviderLogo(provider: item.provider, size: 12).frame(width: 12)
                             }
                             Text(item.provider.displayName).fontWeight(.medium).lineLimit(1)
                             Spacer(minLength: 2)
                             Text(figure(item.value))
                                 .foregroundStyle(.secondary)
+                                .fixedSize()
                                 .contentTransition(.numericText(value: item.value))
                                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: item.value)
                         }
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 4)
                         .frame(height: 24)
                         .background(RoundedRectangle(cornerRadius: 6).fill(hovered == item.provider ? Theme.fill1 : .clear))
                         .opacity(hovered == nil || hovered == item.provider ? 1 : 0.45)
@@ -1033,7 +1033,7 @@ private struct ProviderShareContent: View {
         }
         .font(.system(size: 12))
         .monospacedDigit()
-        .padding(.horizontal, -5)
+        .padding(.horizontal, -4)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
     }
 

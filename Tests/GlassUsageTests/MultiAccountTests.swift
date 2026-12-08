@@ -248,4 +248,24 @@ import Testing
         #expect(found[0].label == "Work Codex")
         #expect(found[0].path == codexWork.standardizedFileURL.path)
     }
+
+    @Test func legacyRemovedProviderAccountsDoNotDropActiveAccounts() throws {
+        let suite = "glassusage.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let legacyJSON = """
+        [
+          {"id":"claude","provider":"claude","label":"Default","source":{"defaultCLI":{}}},
+          {"id":"claude-work","provider":"claude","label":"Work","source":{"profileDirectory":{"_0":"/tmp/claude-work"}}},
+          {"id":"muse","provider":"muse","label":"Default","source":{"defaultCLI":{}}}
+        ]
+        """
+        defaults.set(Data(legacyJSON.utf8), forKey: "providerAccounts")
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.accounts(for: .claude).map(\.id) == ["claude", "claude-work"])
+        #expect(settings.accounts(for: .codex).count == 1)
+        #expect(settings.accounts(for: .antigravity).count == 1)
+    }
 }

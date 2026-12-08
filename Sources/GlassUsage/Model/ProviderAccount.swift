@@ -76,7 +76,7 @@ nonisolated struct ProviderAccount: Codable, Hashable, Identifiable, Sendable {
         guard !name.isEmpty else { return "Profile" }
         let prefixes = [".claude-", ".claude_", "claude-", "claude_",
                         ".codex-", ".codex_", "codex-", "codex_",
-                        ".muse-", ".muse_", ".gemini-"]
+                        ".gemini-"]
         let lower = name.lowercased()
         for prefix in prefixes where lower.hasPrefix(prefix) {
             let rest = String(name.dropFirst(prefix.count))
@@ -99,9 +99,9 @@ nonisolated struct ProviderAccount: Codable, Hashable, Identifiable, Sendable {
 }
 
 nonisolated enum AccountSource: Codable, Hashable, Sendable {
-    /// The CLI's standard location (`~/.claude` / default Keychain item, `~/.codex`, default `agy`, default `muse`).
+    /// The CLI's standard location (`~/.claude` / default Keychain item, `~/.codex`, default `agy`).
     case defaultCLI
-    /// An existing local CLI profile directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME`, or Muse config dir).
+    /// An existing local CLI profile directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME`).
     case profileDirectory(String)
     /// A GlassUsage-managed isolated profile directory under Application Support, signed in via the CLI.
     case managed(String)
@@ -145,9 +145,6 @@ nonisolated enum ProfileDiscovery {
                 home.appending(path: ".gemini/antigravity-cli").standardizedFileURL.path,
                 home.appending(path: ".gemini/antigravity-acp").standardizedFileURL.path,
             ],
-            .muse: [
-                home.appending(path: ".config/muse").standardizedFileURL.path,
-            ],
         ]
         func addEnvDefault(_ key: String, provider: ProviderID, suffix: String? = nil) {
             guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
@@ -159,7 +156,6 @@ nonisolated enum ProfileDiscovery {
         addEnvDefault("GEMINI_HOME", provider: .antigravity)
         addEnvDefault("GEMINI_HOME", provider: .antigravity, suffix: "antigravity-cli")
         addEnvDefault("GEMINI_HOME", provider: .antigravity, suffix: "antigravity-acp")
-        addEnvDefault("XDG_CONFIG_HOME", provider: .muse, suffix: "muse")
 
         var seen = Set<String>()
         var results: [Candidate] = []

@@ -431,7 +431,7 @@ private actor CommandPaths {
     }
 }
 
-/// Limits read through a provider's own CLI (`agy -p /usage`, `muse usage`): the CLI owns the
+/// Limits read through a provider's own CLI (`agy -p /usage`): the CLI owns the
 /// sign-in and its refresh, so GlassUsage never touches the credentials.
 nonisolated enum ProviderCLI {
     /// Maps a failed run to "not signed in" when the CLI says so, otherwise to its first error line.
@@ -447,7 +447,7 @@ nonisolated enum ProviderCLI {
         }
         let signInPhrases = [
             "not logged in", "not signed in", "log in", "sign in",
-            "please login", "login required", "run `muse login`", "run `codex login`",
+            "please login", "login required", "run `codex login`",
             "unauthenticated", "authentication required",
         ]
         if signInPhrases.contains(where: lowered.contains) { return .notSignedIn(provider) }

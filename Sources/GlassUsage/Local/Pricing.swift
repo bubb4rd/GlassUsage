@@ -39,9 +39,13 @@ nonisolated struct PricingTable: Codable, Sendable {
         if let price = prices[id] { return price }
         let undated = id.replacing(/-\d{8}$/, with: "")
         if let price = prices[undated] { return price }
+        let canonical = ModelNames.canonical(id)
+        if canonical != id, canonical != undated, let price = prices[canonical] { return price }
         // Exact built-in hit beats a coarser prefix match from an older cached catalog.
         if fetchedAt != nil {
-            if let exact = Self.builtIn.prices[id] ?? Self.builtIn.prices[undated] { return exact }
+            if let exact = Self.builtIn.prices[id] ?? Self.builtIn.prices[undated] ?? Self.builtIn.prices[canonical] {
+                return exact
+            }
         }
         // Longest catalog id that prefixes `undated` on a delimiter boundary ("gpt-5.1-codex-max-high" → "gpt-5.1-codex-max")
         // without mispricing smaller tiers ("gpt-5-mini" must not inherit "gpt-5").
@@ -112,9 +116,8 @@ nonisolated struct PricingTable: Codable, Sendable {
         return table
     }
 
-    /// Providers whose newer models LiteLLM lists only under their prefix: Muse as "meta/muse-…",
-    /// Gemini 4 as "gemini/gemini-4-…".
-    private static let prefixedFamilies = ["meta/muse-", "gemini/gemini-"]
+    /// Providers whose newer models LiteLLM lists only under their prefix: Gemini 4 as "gemini/gemini-4-…".
+    private static let prefixedFamilies = ["gemini/gemini-"]
 
     static func parseCatalog(_ data: Data) throws -> PricingTable {
         guard let catalog = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -129,12 +132,12 @@ nonisolated struct PricingTable: Codable, Sendable {
             let family = prefixedFamilies.first { id.hasPrefix($0) }
             if family != nil { id = String(id.drop { $0 != "/" }.dropFirst()) }
             guard !id.contains("/"),
-                  ["claude-", "gpt-", "codex", "o3", "o4", "muse-", "gemini-"].contains(where: id.hasPrefix),
+                  ["claude-", "gpt-", "codex", "o3", "o4", "gemini-"].contains(where: id.hasPrefix),
                   let entry = value as? [String: Any],
                   let input = entry["input_cost_per_token"] as? Double,
                   let output = entry["output_cost_per_token"] as? Double else { continue }
             let isClaude = id.hasPrefix("claude-")
-            // Non-Anthropic providers (Google, Meta, OpenAI) bill cache writes as standard input when no surcharge is listed.
+            // Non-Anthropic providers (Google, OpenAI) bill cache writes as standard input when no surcharge is listed.
             let rawCacheWrite = entry["cache_creation_input_token_cost"] as? Double
             let rawCacheWrite1h = entry["cache_creation_input_token_cost_above_1hr"] as? Double
             let price = ModelPrice(input: input, output: output,
@@ -169,14 +172,6 @@ nonisolated struct PricingTable: Codable, Sendable {
             "gpt-5.1-codex-mini": p(0.25, 2, 0.025, 0.25, 0.25),
             "gpt-5.1": p(1.25, 10, 0.125, 1.25, 1.25),
             "gpt-5": p(1.25, 10, 0.125, 1.25, 1.25),
-            // Meta's list prices; Muse has no cache-write tariff, so writes bill as input.
-            "muse-spark-1.3": p(1.25, 4.25, 0.15, 1.25, 1.25),
-            "muse-spark-1.3-contributor": p(0.1, 0.2, 0.002, 0.1, 0.1),
-            "muse-spark-1.2": p(1.25, 4.25, 0.15, 1.25, 1.25),
-            "muse-spark-1.2-contributor": p(0.1, 0.2, 0.002, 0.1, 0.1),
-            "muse-spark-1.1": p(1.25, 4.25, 0.15, 1.25, 1.25),
-            "muse-wonder-1.0": p(4, 20, 0.2, 4, 4),
-            "muse-ember-1.0": p(0.1, 0.5, 0.004, 0.1, 0.1),
             // Google bills context caching by storage time, not per written token, so writes bill as input.
             "gemini-4-neon": p(3, 15, 0.15, 3, 3),
             "gemini-4-hydrogen": p(1.5, 7.5, 0.075, 1.5, 1.5),

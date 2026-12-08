@@ -613,13 +613,11 @@ struct ProviderShares: VectorArithmetic, Equatable {
     var claude: Double = 0
     var codex: Double = 0
     var antigravity: Double = 0
-    var muse: Double = 0
 
     init(_ values: [ProviderID: Double] = [:]) {
         claude = values[.claude] ?? 0
         codex = values[.codex] ?? 0
         antigravity = values[.antigravity] ?? 0
-        muse = values[.muse] ?? 0
     }
 
     subscript(_ provider: ProviderID) -> Double {
@@ -627,7 +625,6 @@ struct ProviderShares: VectorArithmetic, Equatable {
         case .claude: claude
         case .codex: codex
         case .antigravity: antigravity
-        case .muse: muse
         }
     }
 
@@ -638,7 +635,6 @@ struct ProviderShares: VectorArithmetic, Equatable {
         result.claude += rhs.claude
         result.codex += rhs.codex
         result.antigravity += rhs.antigravity
-        result.muse += rhs.muse
         return result
     }
 
@@ -647,7 +643,6 @@ struct ProviderShares: VectorArithmetic, Equatable {
         result.claude -= rhs.claude
         result.codex -= rhs.codex
         result.antigravity -= rhs.antigravity
-        result.muse -= rhs.muse
         return result
     }
 
@@ -655,11 +650,10 @@ struct ProviderShares: VectorArithmetic, Equatable {
         claude *= rhs
         codex *= rhs
         antigravity *= rhs
-        muse *= rhs
     }
 
     var magnitudeSquared: Double {
-        claude * claude + codex * codex + antigravity * antigravity + muse * muse
+        claude * claude + codex * codex + antigravity * antigravity
     }
 }
 

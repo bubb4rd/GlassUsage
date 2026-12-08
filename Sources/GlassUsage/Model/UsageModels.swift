@@ -1,7 +1,7 @@
 import Foundation
 
 nonisolated enum ProviderID: String, Codable, CaseIterable, Identifiable, Sendable {
-    case claude, codex, antigravity, muse
+    case claude, codex, antigravity
 
     var id: String { rawValue }
 
@@ -10,7 +10,6 @@ nonisolated enum ProviderID: String, Codable, CaseIterable, Identifiable, Sendab
         case .claude: "Claude"
         case .codex: "Codex"
         case .antigravity: "Antigravity"
-        case .muse: "Muse Code"
         }
     }
 
@@ -19,7 +18,6 @@ nonisolated enum ProviderID: String, Codable, CaseIterable, Identifiable, Sendab
         case .claude: "Sign in with Claude Code (run `claude`) to see your plan limits."
         case .codex: "Sign in with Codex (run `codex`) using your ChatGPT account."
         case .antigravity: "Sign in with the Antigravity CLI (run `agy`) to see your plan limits."
-        case .muse: "Sign in with Muse Code (run `muse login`) on a Muse Code subscription."
         }
     }
 }

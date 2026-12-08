@@ -1,10 +1,10 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import GlassUsage
 
 /// Parsing of the provider payloads GlassUsage reads through CLIs and logs. The Antigravity payload is
-/// a capture of `agy -p /usage --output-format json` (1.5.7); the Muse Code shapes come from
-/// third-party integrations because Meta doesn't document them, so these pin what the app expects.
+/// a capture of `agy -p /usage --output-format json` (1.5.7).
 @Suite struct ProviderParsingTests {
     private func json(_ text: String) throws -> JSON { try JSON(data: Data(text.utf8)) }
 
@@ -154,79 +154,6 @@ import Testing
         #expect(table.prices["gemini-4-carbon"] == nil, "resellers' copies are skipped")
     }
 
-    @Test func museAllowanceMapsToSessionAndWeek() throws {
-        let snapshot = try MuseProvider.parseUsage(try json("""
-        {"schema": 1, "allowance": {"tier": "Muse Code Power Usage",
-          "window": {"usedPercent": 24, "resetsAtMs": 1763030400000},
-          "weekly": {"usedPercent": 61, "resetsAtMs": 1763337600000}}}
-        """), fetchedAt: .now)
-
-        #expect(snapshot.plan == "Power")
-        #expect(snapshot.windows.map(\.key) == ["session", "weekly"])
-        #expect(snapshot.windows.map(\.percent) == [24, 61])
-        let durations: [TimeInterval] = [18_000, 604_800]
-        #expect(snapshot.windows.map(\.duration) == durations)
-        #expect(snapshot.windows.first?.resetsAt == Date(timeIntervalSince1970: 1_763_030_400))
-    }
-
-    @Test func museIdleSessionWindowLeavesWeekOnly() throws {
-        let snapshot = try MuseProvider.parseUsage(try json("""
-        {"allowance": {"tier": "Muse Code Everyday Usage", "weekly": {"usedPercent": 12, "resetsAtMs": 1763337600000}}}
-        """), fetchedAt: .now)
-        #expect(snapshot.windows.map(\.key) == ["weekly"])
-    }
-
-    @Test func museWithoutAllowanceIsNotZeroPercent() throws {
-        #expect(throws: ProviderError.self) {
-            try MuseProvider.parseUsage(try json(#"{"allowance": null, "reason": "api_key"}"#), fetchedAt: .now)
-        }
-    }
-
-    @Test func museLogCountsCachedInsideInput() throws {
-        let line = try json("""
-        {"schema_version":1,"stream":{"kind":"session","id":"01a0b7d1"},"sequence":39,"recorded_at":1789790455896395,\
-        "payload_type":"runtime.session","payload":{"kind":"run","event":{"kind":"model_completed",\
-        "usage":{"input_tokens":26964,"output_tokens":379,"cached_tokens":5105,"cache_write_tokens":0,"cache_read_tokens":5105,"reasoning_tokens":278},\
-        "duration_ms":5819,"model":"muse-spark-1.3-contributor"}}}
-        """)
-        var project: String?
-        let entry = try #require(LogParsers.muse(line, sessionID: "dir-name", project: &project))
-
-        #expect(entry.provider == .muse)
-        #expect(entry.model == "muse-spark-1.3-contributor")
-        #expect(entry.tokens == TokenCounts(input: 26964 - 5105, output: 379, cacheRead: 5105, cacheWrite: 0))
-        #expect(abs(entry.at.timeIntervalSince1970 - 1_789_790_455.896) < 0.001)
-        #expect(entry.key.hasPrefix("muse:01a0b7d1:39:"), "dedupe on the stream id and sequence")
-    }
-
-    @Test func museLogIgnoresOtherEvents() throws {
-        let line = try json("""
-        {"recorded_at":1789790455896395,"payload":{"event":{"kind":"workflow_child_lifecycle","model":"muse-spark-1.3",\
-        "usage":{"input_tokens":10,"output_tokens":5}}}}
-        """)
-        var project: String?
-        #expect(LogParsers.muse(line, sessionID: "s", project: &project) == nil)
-    }
-
-    /// Line shape from tokscale's Muse Code parser; only the first record's folder counts.
-    @Test func museMetadataSetsTheProjectOnce() throws {
-        func metadata(_ root: String) throws -> JSON {
-            try json("""
-            {"schema_version":1,"stream":{"kind":"session","id":"01a0b7d1"},"sequence":3,"recorded_at":1789790369778491,\
-            "record_type":"event","payload_type":"runtime.session.metadata","payload_schema_version":1,\
-            "payload":{"kind":"metadata","record":{"workspace_root":"\(root)","provider_id":"meta","model_id":"muse-spark-1.3"}}}
-            """)
-        }
-        var project: String?
-        #expect(LogParsers.muse(try metadata("/work/app"), sessionID: "s", project: &project) == nil)
-        #expect(LogParsers.muse(try metadata("/work/other"), sessionID: "s", project: &project) == nil)
-        let entry = try #require(LogParsers.muse(try json("""
-        {"stream":{"id":"01a0b7d1"},"sequence":4,"recorded_at":1789790455896395,"payload":{"event":{"kind":"model_completed",\
-        "usage":{"input_tokens":10,"output_tokens":5},"model":"muse-spark-1.3"}}}
-        """), sessionID: "s", project: &project))
-        #expect(entry.project == "/work/app")
-    }
-
     @Test func antigravityWorkspaceIsAFolderPath() {
         #expect(AntigravityLogs.workspace(ProtoMessage(bytes("3a1566696c653a2f2f2f776f726b2f6d79253230617070"))) == "/work/my app",
                 "field 7, percent-decoded")
@@ -272,11 +199,6 @@ import Testing
             "\(base)/.gemini/antigravity-ide/conversations",
             "\(base)/.t3/userdata/providers/antigravity/acct1/antigravity-acp/conversations",
         ])
-    }
-
-    @Test func museModelsPriceWithoutTheCatalog() throws {
-        let price = try #require(PricingTable.builtIn.price(for: "muse-spark-1.3-contributor"))
-        #expect(price.input == 0.1 / 1e6, "contributor must not fall back to the 12x pricier base model")
     }
 
     @Test func claudeUsageReadsFiveHourAndWeek() throws {
@@ -461,6 +383,122 @@ import Testing
         // Key inside a TOML [section] does not override the root-level base URL.
         try "[profiles.other]\nchatgpt_base_url = \"https://other.example/backend-api\"\n".write(to: config, atomically: true, encoding: .utf8)
         #expect(CodexProvider.usageURL(in: dir).absoluteString == "https://chatgpt.com/backend-api/wham/usage")
+    }
+
+    @Test func antigravityDeduplicatesNoResponseIDAttemptsAndResolvesCompactionSteps() throws {
+        func varint(_ value: UInt64) -> [UInt8] {
+            var v = value
+            var out: [UInt8] = []
+            repeat {
+                var byte = UInt8(v & 0x7F)
+                v >>= 7
+                if v != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while v != 0
+            return out
+        }
+        func fieldVarint(_ field: Int, _ value: Int) -> [UInt8] {
+            varint(UInt64((field << 3) | 0)) + varint(UInt64(bitPattern: Int64(value)))
+        }
+        func fieldBytes(_ field: Int, _ payload: [UInt8]) -> [UInt8] {
+            varint(UInt64((field << 3) | 2)) + varint(UInt64(payload.count)) + payload
+        }
+        func fieldString(_ field: Int, _ text: String) -> [UInt8] {
+            fieldBytes(field, Array(text.utf8))
+        }
+        func usage(input: Int, output: Int, cacheRead: Int = 0) -> [UInt8] {
+            var out = fieldVarint(2, input) + fieldVarint(3, output)
+            if cacheRead > 0 { out += fieldVarint(5, cacheRead) }
+            return out
+        }
+        func stamp(_ seconds: Int) -> [UInt8] { fieldVarint(1, seconds) }
+
+        // gen 0: single attempt (f4 == f17[0]), NO response ID, model 326 ("gemini-4-neon" / "gemini-4-neon-high")
+        let u0 = usage(input: 1000, output: 200, cacheRead: 5000)
+        let gen0 = fieldBytes(1,
+            fieldVarint(3, 326)
+            + fieldBytes(4, u0)
+            + fieldBytes(9, fieldBytes(4, stamp(1_796_054_025)))
+            + fieldBytes(17, fieldBytes(2, u0))
+            + fieldString(19, "gemini-4-neon")
+            + fieldString(21, "gemini-4-neon-high"))
+
+        // gen 1: two attempts where f4 == attempt1 + attempt2, NO response ID
+        let a1 = usage(input: 300, output: 100, cacheRead: 2000)
+        let a2 = usage(input: 700, output: 150, cacheRead: 3000)
+        let sum12 = usage(input: 1000, output: 250, cacheRead: 5000)
+        let gen1 = fieldBytes(1,
+            fieldVarint(3, 326)
+            + fieldBytes(4, sum12)
+            + fieldBytes(9, fieldBytes(4, stamp(1_796_054_100)))
+            + fieldBytes(17, fieldBytes(2, a1))
+            + fieldBytes(17, fieldBytes(2, a2))
+            + fieldString(19, "gemini-4-neon")
+            + fieldString(21, "gemini-4-neon-high"))
+
+        // step 1: mirrors gen 0 (f20 present with f3 omitted -> proto3 default 0!), named "gemini-4-neon-high"
+        let step1 = fieldBytes(8, stamp(1_796_054_030))
+            + fieldBytes(9, u0)
+            + fieldVarint(11, 326)
+            + fieldBytes(20, fieldString(1, "conv-1") + fieldVarint(2, 1))
+            + fieldBytes(24, fieldString(8, "gemini-4-neon-high"))
+
+        // step 2 & 3: mirror the two attempts of gen 1 (f20.f3 = 1)
+        let step2 = fieldBytes(8, stamp(1_796_054_105))
+            + fieldBytes(9, a1)
+            + fieldVarint(11, 326)
+            + fieldBytes(20, fieldString(1, "conv-1") + fieldVarint(2, 2) + fieldVarint(3, 1))
+            + fieldBytes(24, fieldString(8, "gemini-4-neon-high"))
+        let step3 = fieldBytes(8, stamp(1_796_054_110))
+            + fieldBytes(9, a2)
+            + fieldVarint(11, 326)
+            + fieldBytes(20, fieldString(1, "conv-1") + fieldVarint(2, 3) + fieldVarint(3, 1))
+            + fieldBytes(24, fieldString(8, "gemini-4-neon-high"))
+
+        // step 4: compaction step (step_type 23) — no f24, no f11, f9 == f28[0], distinct tokens, f20.f3 = 1
+        let compact = usage(input: 4000, output: 500, cacheRead: 240_000)
+        let step4 = fieldBytes(8, stamp(1_796_054_200))
+            + fieldBytes(9, compact)
+            + fieldBytes(20, fieldString(1, "conv-1") + fieldVarint(2, 4) + fieldVarint(3, 1))
+            + fieldBytes(28, fieldBytes(2, compact))
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "agy-dedupe-\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        let schema = """
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+        """
+        #expect(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
+
+        func insert(_ sql: String, idx: Int64, bytes: [UInt8]) {
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, idx)
+            let bindStatus = bytes.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(raw.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            #expect(bindStatus == SQLITE_OK)
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        }
+        insert("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", idx: 0, bytes: gen0)
+        insert("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", idx: 1, bytes: gen1)
+        insert("INSERT INTO steps (idx, metadata) VALUES (?, ?)", idx: 1, bytes: step1)
+        insert("INSERT INTO steps (idx, metadata) VALUES (?, ?)", idx: 2, bytes: step2)
+        insert("INSERT INTO steps (idx, metadata) VALUES (?, ?)", idx: 3, bytes: step3)
+        insert("INSERT INTO steps (idx, metadata) VALUES (?, ?)", idx: 4, bytes: step4)
+
+        let entries = try #require(AntigravityLogs.entriesResult(in: dbURL))
+        // Expected: gen 0 (1 entry), gen 1 attempts a1 & a2 (2 entries), compaction step 4 (1 entry) = 4 total.
+        #expect(entries.count == 4, "no double-counting f4/f17, no triple-counting steps, no double-counting compaction f9/f28")
+        #expect(entries.allSatisfy { $0.model == "gemini-4-neon" }, "compaction step resolves to gemini-4-neon, never 'antigravity'")
+        let total = entries.reduce(into: TokenCounts()) { $0 += $1.tokens }
+        #expect(total == TokenCounts(input: 6000, output: 950, cacheRead: 250_000, cacheWrite: 0))
     }
 }
 

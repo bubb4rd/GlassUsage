@@ -4,9 +4,10 @@ import SwiftUI
 /// Multi-account management inside Settings' Limits card: stays a single compact row until the user adds
 /// another account, then shows each provider's accounts with inline rename, CLI sign-in, folder linking,
 /// and one-click discovery of existing local CLI / T3 Code profiles.
-struct AccountsSection: View {
+struct AccountsSection<Trailing: View>: View {
     let store: UsageStore
     @Binding var isModalOpen: Bool
+    @ViewBuilder let trailingCell: () -> Trailing
 
     @State private var addingAccount = false
     @State private var addProvider: ProviderID = .claude
@@ -24,47 +25,57 @@ struct AccountsSection: View {
         let hasMultiple = settings.hasMultipleAccounts
         let showingRows = hasMultiple || addingAccount || !store.signingInAccountIDs.isEmpty
 
-        SettingsRow("Accounts") {
-            Button {
-                withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
-                    addingAccount.toggle()
-                    if addingAccount {
-                        addProvider = settings.enabledProviders.first ?? .claude
-                        newAccountLabel = ""
-                        statusMessage = nil
-                    } else {
-                        renamingAccountID = nil
-                        statusMessage = nil
+        SettingsSplitRow {
+            HStack(spacing: 6) {
+                Text("Accounts")
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    withAnimation(reduceMotion ? nil : UsagePanelView.resize) {
+                        addingAccount.toggle()
+                        if addingAccount {
+                            addProvider = settings.enabledProviders.first ?? .claude
+                            newAccountLabel = ""
+                            statusMessage = nil
+                        } else {
+                            renamingAccountID = nil
+                            statusMessage = nil
+                        }
                     }
+                    if addingAccount {
+                        discoveryGeneration += 1
+                        addFieldFocused = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: addingAccount ? "checkmark" : "plus")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(addingAccount ? "Done" : "Add")
+                    }
+                    .padding(.horizontal, 8)
+                    .chip(selected: addingAccount)
                 }
-                if addingAccount {
-                    discoveryGeneration += 1
-                    addFieldFocused = true
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: addingAccount ? "checkmark" : "plus")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(addingAccount ? "Done" : "Add")
-                }
-                .padding(.horizontal, 9)
-                .chip(selected: addingAccount)
+                .buttonStyle(.plain)
+                .help(addingAccount ? "Close account editor" : "Add another account via sign-in or a local CLI profile folder")
+                .accessibilityLabel(addingAccount ? "Done editing accounts" : "Add account")
             }
-            .buttonStyle(.plain)
-            .help(addingAccount ? "Close account editor" : "Add another account via sign-in or a local CLI profile folder")
-            .accessibilityLabel(addingAccount ? "Done editing accounts" : "Add account")
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+        } trailing: {
+            trailingCell()
         }
 
         if showingRows {
             let visibleAccounts = accountsToList
             if !visibleAccounts.isEmpty {
+                SettingsDivider(inset: 0)
                 VStack(spacing: 2) {
                     ForEach(visibleAccounts) { account in
                         accountRow(account, canRemove: settings.accounts(for: account.provider).count > 1)
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .padding(.vertical, 8)
             }
         }
 

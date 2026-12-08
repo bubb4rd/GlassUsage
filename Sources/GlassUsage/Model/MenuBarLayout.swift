@@ -349,7 +349,7 @@ nonisolated struct ResolvedIcon: Hashable, Sendable {
 }
 
 extension RingSource {
-    /// Nil when the provider's reading has no such window (Muse Code reports no session): the ring is left out
+    /// Nil when the provider's reading has no such window (e.g. an idle session): the ring is left out
     /// rather than drawn empty for good. A ring without a reading draws an empty track, dimmed.
     func resolve(_ state: ProviderState?, accountLabel: String? = nil, now: Date) -> ResolvedRing? {
         guard let state, let snapshot = state.snapshot else {

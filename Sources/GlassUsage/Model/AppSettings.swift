@@ -84,7 +84,6 @@ final class AppSettings {
             .claude: [URL.homeDirectory.appending(path: ".claude").path],
             .codex: [CodexProvider.authFileURL.path],
             .antigravity: [AntigravityProvider.stateDirectory.path, AntigravityLogs.t3ProfilesDirectory.path],
-            .muse: [MuseProvider.authFileURL.path],
         ]
         var registered: [String: Any] = [
             Keys.hover: false,
@@ -278,8 +277,13 @@ final class AppSettings {
         data.flatMap { try? JSONDecoder().decode(MenuBarLayout.self, from: $0) }
     }
 
+    private struct LossyDecodable<Value: Decodable>: Decodable {
+        let value: Value?
+        init(from decoder: Decoder) { value = try? Value(from: decoder) }
+    }
+
     private static func decodeAccounts(_ data: Data?) -> [ProviderAccount]? {
-        data.flatMap { try? JSONDecoder().decode([ProviderAccount].self, from: $0) }
+        data.flatMap { try? JSONDecoder().decode([LossyDecodable<ProviderAccount>].self, from: $0).compactMap(\.value) }
     }
 
     private enum Keys {

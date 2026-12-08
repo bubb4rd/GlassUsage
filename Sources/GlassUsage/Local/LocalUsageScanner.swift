@@ -16,17 +16,19 @@ actor LocalUsageScanner {
         /// Latest write to a SQLite database or its WAL, which can change without changing size.
         var modified: Date?
         var codex: LogParsers.CodexState?
-        /// The session folder from an omp header or Muse Code metadata record.
+        /// The session folder from an omp header.
         var project: String? = nil
         var entries: [UsageEntry]
     }
 
     /// One log's parse state as stored in `local-usage-cache/<SHA-1 of the log path>.plist`.
     private struct StoredFile: Codable, Sendable {
-        /// 2: entries carry their project folder. 3: Antigravity and Muse Code entries do too.
+        /// 2: entries carry their project folder. 3: Antigravity entries do too.
         /// 4: the Antigravity desktop app's placeholder models are named; its source is `antigravity`.
         /// 5: Antigravity conversations ignore T3 Code's attachments workspace so they credit their real project.
-        static let currentVersion = 5
+        /// 6: Antigravity deduplicates response-ID-less attempts/steps and resolves model-less compaction steps.
+        /// 7: Muse Code provider removed.
+        static let currentVersion = 7
         var version = currentVersion
         let path: String
         let state: FileState
@@ -249,7 +251,6 @@ actor LocalUsageScanner {
         let codexHome = CodexProvider.codexHome
         var codexRoots = [codexHome.appending(path: "sessions"), codexHome.appending(path: "archived_sessions")]
         var antigravityRoots = AntigravityLogs.conversationDirectories()
-        var museRoots = [MuseProvider.sessionsDirectory]
 
         for account in accounts {
             guard let dir = account.profileDirectoryURL else { continue }
@@ -263,8 +264,6 @@ actor LocalUsageScanner {
                 for subdir in ["antigravity-cli", "antigravity-acp", "antigravity", "antigravity-ide"] {
                     antigravityRoots.append(dir.appending(path: "\(subdir)/conversations", directoryHint: .isDirectory))
                 }
-            case .muse:
-                museRoots.append(dir.appending(path: "sessions", directoryHint: .isDirectory))
             }
         }
 
@@ -277,7 +276,6 @@ actor LocalUsageScanner {
             (.claudeCode, unique(claudeRoots)),
             (.codexCLI, unique(codexRoots)),
             (.antigravity, unique(antigravityRoots)),
-            (.museCode, unique(museRoots)),
             (.omp, [home.appending(path: ".omp/agent/sessions")]),
         ]
     }
@@ -293,7 +291,6 @@ actor LocalUsageScanner {
                                                                   options: [.skipsHiddenFiles]) else { continue }
             for case let url as URL in enumerator where url.pathExtension == expectedExt {
                 if source == .codexCLI && !url.lastPathComponent.hasPrefix("rollout-") { continue }
-                if source == .museCode && url.lastPathComponent != "session.jsonl" { continue }
                 guard let values = try? url.resourceValues(forKeys: keySet), values.isRegularFile == true,
                       var mtime = values.contentModificationDate, var size = values.fileSize else { continue }
                 if isDatabase {
@@ -327,8 +324,6 @@ actor LocalUsageScanner {
         var codex = state.codex ?? LogParsers.CodexState()
         var project = state.project
         let stem = file.url.deletingPathExtension().lastPathComponent
-        // Muse Code names the session's directory, not the file.
-        let sessionDir = file.url.deletingLastPathComponent().lastPathComponent
         let needles = LogParsers.needles(for: source)
 
         // Recording only what was consumed means a half-written last line is read next time.
@@ -338,7 +333,6 @@ actor LocalUsageScanner {
             case .claudeCode: LogParsers.claudeCode(json)
             case .omp: LogParsers.omp(json, project: &project)
             case .codexCLI: LogParsers.codex(json, state: &codex, fileStem: stem)
-            case .museCode: LogParsers.muse(json, sessionID: sessionDir, project: &project)
             case .antigravity: nil
             }
             if let entry { state.entries.append(entry) }
@@ -346,12 +340,6 @@ actor LocalUsageScanner {
         state.size += consumed
         if source == .codexCLI { state.codex = codex }
         state.project = project
-        // Muse Code can log its folder after the first completions; fill those in once, when it appears.
-        if source == .museCode, let project, resume?.project == nil {
-            for index in state.entries.indices where state.entries[index].project == nil {
-                state.entries[index].project = project
-            }
-        }
         return state
     }
 

@@ -63,19 +63,13 @@ import Testing
         #expect(entry.project == "/work/app")
     }
 
-    @Test func ompCountsGeminiAndMuseMessages() throws {
+    @Test func ompCountsGeminiMessages() throws {
         var project: String?
         let gemini = try #require(LogParsers.omp(try json("""
         {"type":"message","id":"m1","timestamp":"2026-11-16T10:00:00Z","message":{"role":"assistant","provider":"google-antigravity",\
         "model":"gemini-4-neon","usage":{"input":100,"output":25,"cacheRead":0,"cacheWrite":0}}}
         """), project: &project))
         #expect(gemini.provider == .antigravity)
-
-        let muse = try #require(LogParsers.omp(try json("""
-        {"type":"message","id":"m2","timestamp":"2026-11-16T10:01:00Z","message":{"role":"assistant","provider":"cursor",\
-        "model":"muse-spark-1.3","usage":{"input":80,"output":20,"cacheRead":0,"cacheWrite":0}}}
-        """), project: &project))
-        #expect(muse.provider == .muse)
     }
 
     private func projectSummary(_ projects: [(String?, Int)]) -> [ProjectSpend] {
@@ -122,9 +116,9 @@ import Testing
         }
         let entries = [
             entry("a", .claude, "\(home)/work/app", 300), entry("b", .codex, "\(home)/work/app", 200),
-            entry("c", .claude, "\(home)/personal/app", 400), entry("d", .muse, nil, 100), entry("e", .claude, home, 50),
+            entry("c", .claude, "\(home)/personal/app", 400), entry("d", .antigravity, nil, 100), entry("e", .claude, home, 50),
         ]
-        let reports = [ProviderID.claude, .codex, .muse].map {
+        let reports = [ProviderID.claude, .codex, .antigravity].map {
             LocalUsageReport.build(provider: $0, entries: entries, pricing: .builtIn, days: 30, now: now)
         }
         let projects = SpendSummary(reports: reports, range: .today, unit: .value).projects
@@ -288,10 +282,18 @@ import Testing
         #expect(remoteOnly.price(for: "gpt-5.4-nano") == nil)
         #expect(remoteOnly.price(for: "gpt-5.4-2026-08-01")?.input == 10e-6)
 
-        // Display names strip [1m], normalize legacy Claude 3.5, and keep qualifiers.
+        // Display names strip [1m], dates, and effort/thinking qualifiers, and normalize legacy Claude order.
         #expect(ModelNames.display("claude-opus-4-6[1m]") == "Opus 4.6")
         #expect(ModelNames.display("claude-3-5-sonnet-20241022") == "Sonnet 3.5")
-        #expect(ModelNames.display("claude-opus-4-6-thinking") == "Opus 4.6 Thinking")
+        #expect(ModelNames.display("claude-opus-4-6-thinking") == "Opus 4.6")
+        #expect(ModelNames.display("gemini-4-neon-high") == "Gemini 4 Neon")
+        #expect(ModelNames.display("gemini-4-hydrogen-tiered-high") == "Gemini 4 Hydrogen")
+        #expect(ModelNames.display("gemini-3.8-flash-n") == "Gemini 3.8 Flash")
+        #expect(ModelNames.display("gemini-4-argon-trial") == "Gemini 4 Argon")
+        #expect(ModelNames.display("gpt-5.1-codex-max-high") == "GPT-5.1 Codex Max")
+        #expect(ModelNames.display("gpt-5.1-codex-mini") == "GPT-5.1 Codex Mini")
+        #expect(ModelNames.display("o3-high") == "o3")
+        #expect(ModelNames.display("o4-mini-high") == "o4-mini")
 
         // SpendSummary.hasUnpriced is scoped to in-range days only.
         let now = Date.now
@@ -309,6 +311,62 @@ import Testing
         let weekSummary = SpendSummary(reports: [report], range: .week, unit: .value)
         #expect(!todaySummary.hasUnpriced, "unpriced model from yesterday shouldn't flag Today")
         #expect(weekSummary.hasUnpriced)
+    }
+
+    @Test func modelVariantsCombineTokensAndCostWhileKeepingDistinctTiersSeparate() throws {
+        let now = Date.now
+        func entry(_ key: String, _ provider: ProviderID, _ source: LocalSource, _ model: String, _ input: Int) -> UsageEntry {
+            UsageEntry(key: key, at: now, provider: provider, source: source, model: model,
+                       tokens: TokenCounts(input: input, output: 0, cacheRead: 0, cacheWrite: 0),
+                       cacheWrite1h: 0, recordedCost: nil)
+        }
+
+        let entries = [
+            // Antigravity: Gemini 4 Neon base + effort variants should combine into one row.
+            entry("n1", .antigravity, .antigravity, "gemini-4-neon", 1_000_000),
+            entry("n2", .antigravity, .antigravity, "gemini-4-neon-high", 500_000),
+            entry("n3", .antigravity, .antigravity, "gemini-4-neon-low", 250_000),
+            // Antigravity: Gemini 4 Hydrogen tiered/effort variants combine; stays separate from Neon.
+            entry("h1", .antigravity, .antigravity, "gemini-4-hydrogen", 400_000),
+            entry("h2", .antigravity, .antigravity, "gemini-4-hydrogen-tiered-high", 100_000),
+            // Antigravity: Claude Opus effort variants combine under Antigravity, separate from Claude provider.
+            entry("ao1", .antigravity, .antigravity, "claude-opus-5-5-high", 200_000),
+            entry("ao2", .antigravity, .antigravity, "claude-opus-5-5-medium", 100_000),
+            // Claude: Opus variants (thinking, [1m], dated, max) combine into one row.
+            entry("co1", .claude, .claudeCode, "claude-opus-5-5", 300_000),
+            entry("co2", .claude, .claudeCode, "claude-opus-5-5-thinking", 200_000),
+            entry("co3", .claude, .claudeCode, "claude-opus-5-5[1m]", 100_000),
+            // Codex: Codex Max + effort combine, while Codex Mini stays separate.
+            entry("x1", .codex, .codexCLI, "gpt-5.1-codex-max", 100_000),
+            entry("x2", .codex, .codexCLI, "gpt-5.1-codex-max-high", 100_000),
+            entry("x3", .codex, .codexCLI, "gpt-5.1-codex-mini", 500_000),
+        ]
+
+        let reports = LocalUsageReport.buildAll(entries: entries, pricing: .builtIn, days: 7, now: now)
+        let summary = SpendSummary(reports: Array(reports.values), range: .today, unit: .value)
+
+        let byID = Dictionary(uniqueKeysWithValues: summary.models.map { ($0.id, $0) })
+        let neon = try #require(byID["antigravity:gemini-4-neon"])
+        #expect(neon.displayName == "Gemini 4 Neon")
+        #expect(neon.tokens.total == 1_750_000)
+        // Gemini 4 Neon input is $3/M -> 1.75M = $5.25
+        #expect(abs(neon.cost - 5.25) < 1e-9)
+        #expect(neon.variants == ["gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-low"])
+
+        let hydrogen = try #require(byID["antigravity:gemini-4-hydrogen"])
+        #expect(hydrogen.displayName == "Gemini 4 Hydrogen")
+        #expect(hydrogen.tokens.total == 500_000)
+        #expect(abs(hydrogen.cost - 0.75) < 1e-9)
+
+        let agOpus = try #require(byID["antigravity:claude-opus-5-5"])
+        #expect(agOpus.tokens.total == 300_000)
+        let claudeOpus = try #require(byID["claude:claude-opus-5-5"])
+        #expect(claudeOpus.tokens.total == 600_000)
+        #expect(abs(claudeOpus.cost - 2.40) < 1e-9)
+
+        #expect(byID["codex:gpt-5.1-codex-max"]?.tokens.total == 200_000)
+        #expect(byID["codex:gpt-5.1-codex-mini"]?.tokens.total == 500_000)
+        #expect(summary.models.count == 6)
     }
 }
 

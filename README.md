@@ -114,7 +114,6 @@ macOS asks before an app reads Documents, Desktop, Downloads, cloud storage or e
 | Claude | Session · Weekly | API | Claude Code | `claude` |
 | Codex | Session · Weekly · Monthly | API | Codex CLI | `codex` |
 | Antigravity | Session · Weekly · Model groups | CLI | Antigravity CLI, app, IDE, T3 Code | `agy` |
-| Muse Code | Session · Weekly | CLI | Muse Code | `muse login` |
 
 **API:** GlassUsage asks the provider's usage service with the login its tool already keeps. **CLI:** it asks the provider's own command-line tool, so it never sees the login. Plan limits need a subscription sign-in; API-key logins have no limits to show. Sessions run through omp count toward the provider they used.
 
@@ -185,7 +184,7 @@ Bug reports and pull requests are welcome. Please include your macOS version and
 - Visual language: [TokenHell](https://github.com/ghostpengu/tokenhell) by ghostpengu
 - Log parsing approach: [ccusage](https://github.com/ryoppippi/ccusage); prices: [LiteLLM](https://github.com/BerriAI/litellm)
 - Updates: [Sparkle](https://sparkle-project.org)
-- Provider marks: [Simple Icons](https://simpleicons.org) (CC0) and the Gemini sparkle. Claude is a trademark of Anthropic; Codex and the OpenAI logo are trademarks of OpenAI; Google, Gemini and Antigravity are trademarks of Google; Meta and Muse are trademarks of Meta.
+- Provider marks: [Simple Icons](https://simpleicons.org) (CC0) and the Gemini sparkle. Claude is a trademark of Anthropic; Codex and the OpenAI logo are trademarks of OpenAI; Google, Gemini and Antigravity are trademarks of Google.
 
 ## License
 

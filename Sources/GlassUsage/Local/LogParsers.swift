@@ -1,7 +1,7 @@
 import Foundation
 
 /// Parses one session log line at a time. Lines arrive in file order; parsers that carry
-/// state across lines (Codex, the project folder of omp and Muse Code) persist it in `FileState` so appends parse incrementally.
+/// state across lines (Codex, the project folder of omp) persist it in `FileState` so appends parse incrementally.
 nonisolated enum LogParsers {
     /// Byte patterns a line must contain to be worth decoding.
     static func needles(for source: LocalSource) -> [[UInt8]] {
@@ -9,7 +9,6 @@ nonisolated enum LogParsers {
         case .claudeCode: [Array(#""usage""#.utf8)]
         case .omp: [Array(#""usage""#.utf8), Array(#""session""#.utf8)]
         case .codexCLI: [Array("token_count".utf8), Array("turn_context".utf8), Array("session_meta".utf8)]
-        case .museCode: [Array("model_completed".utf8), Array("runtime.session.metadata".utf8)]
         case .antigravity: []  // SQLite, read by AntigravityLogs
         }
     }
@@ -68,7 +67,6 @@ nonisolated enum LogParsers {
         case "anthropic": return .claude
         case "openai-codex", "openai": return .codex
         case "google", "google-gemini-cli", "google-antigravity", "gemini": return .antigravity
-        case "meta", "muse": return .muse
         default:
             let id = model.lowercased()
             if id.hasPrefix("claude") { return .claude }
@@ -76,49 +74,8 @@ nonisolated enum LogParsers {
                 return .codex
             }
             if id.hasPrefix("gemini-") { return .antigravity }
-            if id.hasPrefix("muse-") { return .muse }
             return nil
         }
-    }
-
-    // MARK: Muse Code ($XDG_DATA_HOME/muse/sessions/YYYY/MM/DD/<session>/session.jsonl)
-
-    /// Counts `model_completed` events only; a parent session's workflow aggregates repeat what
-    /// its `subagent/*/session.jsonl` transcripts already record. `project` takes the first
-    /// `runtime.session.metadata` record's `workspace_root`, which may follow the first completion.
-    static func muse(_ json: JSON, sessionID: String, project: inout String?) -> UsageEntry? {
-        if json["payload_type"].string == "runtime.session.metadata" {
-            project = project ?? json["payload"]["record"]["workspace_root"].string
-            return nil
-        }
-        let event = json["payload"]["event"]
-        let usage = event["usage"]
-        guard event["kind"].string == "model_completed", usage.exists, let model = event["model"].string,
-              let recordedAt = json["recorded_at"].double, let at = museDate(recordedAt) else { return nil }
-        // Cached tokens are a subset of input and reasoning rides inside output, as with OpenAI.
-        let input = usage["input_tokens"].int
-        let cached = min(usage["cache_read_tokens"].exists ? usage["cache_read_tokens"].int : usage["cached_tokens"].int, input)
-        let tokens = TokenCounts(input: input - cached, output: usage["output_tokens"].int,
-                                 cacheRead: cached, cacheWrite: usage["cache_write_tokens"].int)
-        guard tokens.total > 0 else { return nil }
-        // `sequence` is the stream's stable ordinal, so a replayed record yields the same key.
-        let stream = json["stream"]["id"].string ?? sessionID
-        let ordinal = json["sequence"].exists ? String(json["sequence"].int) : String(JSON.safeInt(recordedAt))
-        let key = "muse:\(stream):\(ordinal):\(tokens.input):\(tokens.output):\(tokens.cacheRead):\(tokens.cacheWrite)"
-        return UsageEntry(key: key, at: at, provider: .muse, source: .museCode, model: model, tokens: tokens,
-                          cacheWrite1h: 0, recordedCost: nil, project: project)
-    }
-
-    /// `recorded_at` is microseconds today; accept milliseconds and seconds so a unit change can't
-    /// land usage in 1970 or the far future.
-    private static func museDate(_ raw: Double) -> Date? {
-        let seconds: Double = switch raw {
-        case 1e15...: raw / 1e6
-        case 1e12...: raw / 1e3
-        case 1e9...: raw
-        default: 0
-        }
-        return seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
     }
 
     // MARK: Codex CLI (~/.codex/sessions/**/rollout-*.jsonl)

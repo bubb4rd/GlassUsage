@@ -383,7 +383,7 @@ final class UsageStore {
                 await ClaudeProvider.forgetAccount(account)
             case .antigravity:
                 await AntigravityProvider.forgetAccount(accountID: account.id)
-            case .codex, .muse:
+            case .codex:
                 break
             }
             if account.isManaged, let dir = account.profileDirectoryURL {
@@ -434,7 +434,6 @@ final class UsageStore {
             case .claude: return .success(try await ClaudeProvider.fetch(account: account, forceRefresh: forceRefresh))
             case .codex: return .success(try await CodexProvider.fetch(account: account))
             case .antigravity: return .success(try await AntigravityProvider.fetch(account: account, forceRefresh: forceRefresh))
-            case .muse: return .success(try await MuseProvider.fetch(account: account))
             }
         } catch let error as ProviderError {
             return .failure(error)
@@ -452,7 +451,6 @@ final class UsageStore {
             case .claude: try await ClaudeProvider.signIn(profileDirectory: profileDirectory)
             case .codex: try await CodexProvider.signIn(profileDirectory: profileDirectory)
             case .antigravity: try await AntigravityProvider.signIn(profileDirectory: profileDirectory, account: account)
-            case .muse: try await MuseProvider.signIn(profileDirectory: profileDirectory)
             }
             return .success(())
         } catch let error as ProviderError {
@@ -469,9 +467,14 @@ final class UsageStore {
         }
     }
 
+    private struct LossySnapshot: Decodable {
+        let value: ProviderSnapshot?
+        init(from decoder: Decoder) { value = try? ProviderSnapshot(from: decoder) }
+    }
+
     private func restoreSnapshots() {
         guard let data = UserDefaults.standard.data(forKey: Self.snapshotsKey),
-              let snapshots = try? JSONDecoder().decode([ProviderSnapshot].self, from: data) else { return }
+              let snapshots = try? JSONDecoder().decode([LossySnapshot].self, from: data).compactMap(\.value) else { return }
         let knownIDs = Set(settings.accounts.map(\.id))
         for snapshot in snapshots where knownIDs.contains(snapshot.resolvedAccountID) {
             states[snapshot.resolvedAccountID] = ProviderState(snapshot: snapshot)

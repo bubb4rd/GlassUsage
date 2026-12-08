@@ -28,18 +28,13 @@ struct SettingsView: View {
             AdaptiveScrollBody(maxHeight: maxBodyHeight) {
                 VStack(alignment: .leading, spacing: 12) {
                     SettingsSection("Limits") {
-                        FlowLayout { ForEach(ProviderID.allCases) { trackChip($0) } }
-                            .padding(8)
-                        SettingsDivider()
-                        AccountsSection(store: store, isModalOpen: $isModalOpen)
-                        SettingsDivider()
-                        SettingsRow("Limit alerts") { alertsControl }
-                            .help("Notify when a tracked limit reaches this level, and again when it resets")
-                            .task {
-                                if settings.limitAlert != .off { await store.alerts.refreshPermission() }
-                            }
+                        providerBar
+                        SettingsDivider(inset: 0)
+                        AccountsSection(store: store, isModalOpen: $isModalOpen) {
+                            alertsCell
+                        }
                         ForEach(groupedProviders) { provider in
-                            SettingsDivider()
+                            SettingsDivider(inset: 0)
                             SettingsRow("\(provider.displayName) models") { groupControl(provider) }
                         }
                     }
@@ -47,48 +42,47 @@ struct SettingsView: View {
 
                     SettingsSection("Menu bar") {
                         MenuBarSection(store: store, menuBarHidden: menuBarHidden)
-                        SettingsDivider()
-                        SettingsRow("Open on hover") {
-                            Toggle("Open on hover", isOn: $settings.openOnHover)
-                                .labelsHidden()
-                                .pointingHand()
-                        }
                     }
                     .reveal(after: Motion.step * 2)
 
-                    SettingsSection("Spend") {
-                        SettingsRow("Show") {
-                            PillPicker(options: SpendUnit.allCases.map { ($0, $0.label) }, selection: $settings.spendUnit) {
-                                Image(systemName: $0.symbol).font(.system(size: 9.5, weight: .semibold))
+                    SettingsSection("Spend", trailingTitle: ("Lists", width: 108)) {
+                        HStack(spacing: 0) {
+                            VStack(spacing: 0) {
+                                spendInlineRow("Show") {
+                                    PillPicker(options: SpendUnit.allCases.map { ($0, $0.label) }, selection: $settings.spendUnit, compact: true) {
+                                        Image(systemName: $0.symbol).font(.system(size: 9.5, weight: .semibold))
+                                    }
+                                }
+                                .help("What the spend block leads with and ranks by: dollars at API list prices, or tokens")
+                                SettingsDivider(inset: 0)
+                                spendInlineRow("Chart") {
+                                    PillPicker(options: SpendView.allCases.map { ($0, $0.label) }, selection: $settings.spendView, compact: true) {
+                                        Image(systemName: $0.symbol).font(.system(size: 9.5))
+                                    }
+                                }
+                                SettingsDivider(inset: 0)
+                                spendInlineRow("Colors") {
+                                    SettingsMenuPicker(
+                                        SpendColors.allCases.map { ($0, $0.label) },
+                                        selection: $settings.spendColors,
+                                        label: "Colors",
+                                        help: "How the spend charts tell providers apart: gray steps or a color palette",
+                                        menuImage: swatchImage
+                                    ) { swatch($0) }
+                                }
+                                SettingsDivider(inset: 0)
+                                spendInlineRow("Fill") {
+                                    PillPicker(options: ChartFill.allCases.map { ($0, $0.label) }, selection: $settings.chartFill, compact: true)
+                                }
+                                .help("Solid fills, or a dot-matrix dither on the limit rings, spend bar, day chart and list bars")
                             }
+                            .frame(maxWidth: .infinity)
+                            SettingsVerticalDivider()
+                            listSidebar
+                                .frame(width: 108)
                         }
-                        .help("What the spend block leads with and ranks by: dollars at API list prices, or tokens")
-                        SettingsDivider()
-                        SettingsRow("Chart") {
-                            PillPicker(options: SpendView.allCases.map { ($0, $0.label) }, selection: $settings.spendView) {
-                                Image(systemName: $0.symbol).font(.system(size: 9.5))
-                            }
-                        }
-                        SettingsDivider()
-                        SettingsRow("Colors") {
-                            SettingsMenuPicker(
-                                SpendColors.allCases.map { ($0, $0.label) },
-                                selection: $settings.spendColors,
-                                label: "Colors",
-                                help: "How the spend charts tell providers apart: gray steps or a color palette",
-                                menuImage: swatchImage
-                            ) { swatch($0) }
-                        }
-                        SettingsDivider()
-                        SettingsRow("Fill") {
-                            PillPicker(options: ChartFill.allCases.map { ($0, $0.label) }, selection: $settings.chartFill)
-                        }
-                        .help("Solid fills, or a dot-matrix dither on the limit rings, spend bar, day chart and list bars")
-                        SettingsDivider()
-                        SettingsRow("Lists") {
-                            HStack(spacing: 5) { ForEach(SpendBreakdown.allCases, id: \.self) { listChip($0) } }
-                        }
-                        SettingsDivider()
+                        .fixedSize(horizontal: false, vertical: true)
+                        SettingsDivider(inset: 0)
                         SettingsRow("Projects in Documents & Desktop") {
                             Toggle("Projects in Documents & Desktop", isOn: $settings.readProtectedFolders)
                                 .labelsHidden()
@@ -99,23 +93,35 @@ struct SettingsView: View {
                     .reveal(after: Motion.step * 3)
 
                     SettingsSection("General") {
-                        SettingsRow("Refresh every") {
-                            SettingsMenuPicker(
-                                AppSettings.refreshChoices.map { ($0, "\($0) min") },
-                                selection: Binding(
-                                    get: { settings.refreshMinutes },
-                                    set: { settings.refreshMinutes = $0; store.start() }),
-                                label: "Refresh interval",
-                                help: "How often limits are fetched")
-                        }
-                        SettingsDivider()
-                        SettingsRow("Launch at login") {
-                            Toggle("Launch at login", isOn: $settings.launchAtLogin)
-                                .labelsHidden()
-                                .pointingHand()
+                        SettingsSplitRow {
+                            HStack(spacing: 6) {
+                                Text("Refresh")
+                                Spacer(minLength: 4)
+                                SettingsMenuPicker(
+                                    AppSettings.refreshChoices.map { ($0, "\($0) min") },
+                                    selection: Binding(
+                                        get: { settings.refreshMinutes },
+                                        set: { settings.refreshMinutes = $0; store.start() }),
+                                    label: "Refresh interval",
+                                    help: "How often limits are fetched")
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                        } trailing: {
+                            HStack(spacing: 6) {
+                                Text("Open at login")
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Toggle("Open at login", isOn: $settings.launchAtLogin)
+                                    .labelsHidden()
+                                    .pointingHand()
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .help("Launch GlassUsage automatically when you log in")
                         }
                         if updater.isAvailable {
-                            SettingsDivider()
+                            SettingsDivider(inset: 0)
                             SettingsRow("Update automatically") {
                                 Toggle("Update automatically", isOn: $updater.automaticallyChecks)
                                     .labelsHidden()
@@ -178,8 +184,8 @@ struct SettingsView: View {
 
     private var privacyNotes: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("**Limits.** Reads Claude Code's Keychain login and Codex's auth.json, and asks the Antigravity and Muse Code CLIs (`agy -p /usage`, `muse usage`). Additional accounts read their linked CLI profile folders or sign in through the provider's own CLI into an isolated local profile.")
-            Text("**Spend.** Token spend comes from Claude Code, Codex CLI, Antigravity, Muse Code and omp logs on this Mac, priced with LiteLLM's public list.")
+            Text("**Limits.** Reads Claude Code's Keychain login and Codex's auth.json, and asks the Antigravity CLI (`agy -p /usage`). Additional accounts read their linked CLI profile folders or sign in through the provider's own CLI into an isolated local profile.")
+            Text("**Spend.** Token spend comes from Claude Code, Codex CLI, Antigravity and omp logs on this Mac, priced with LiteLLM's public list.")
             Text("**Project folders.** Reads each project folder's app icon, logo or favicon, and its `.git` to find the repository a subfolder or worktree belongs to. Folders in Documents, Desktop, Downloads, cloud storage and external drives are only read once you turn that on, in Settings or under the Projects list.")
         }
         .font(.system(size: 11.5))
@@ -198,6 +204,23 @@ struct SettingsView: View {
     }
 
     // MARK: Controls
+
+    /// Compact Alerts cell for the Limits split row alongside Accounts.
+    private var alertsCell: some View {
+        let settings = store.settings
+        return HStack(spacing: 6) {
+            Text("Alerts")
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            alertsControl
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+        .help("Notify when a tracked limit reaches this level, and again when it resets")
+        .task {
+            if settings.limitAlert != .off { await store.alerts.refreshPermission() }
+        }
+    }
 
     /// The alert level, and a way to System Settings when macOS blocks the notifications.
     @ViewBuilder
@@ -230,7 +253,7 @@ struct SettingsView: View {
         }
     }
 
-    /// The four providers as stripes in `colors`, so each option shows its palette; graphite's gray steps are
+    /// The three providers as stripes in `colors`, so each option shows its palette; graphite's gray steps are
     /// parted by a hairline, as in its charts.
     private func swatch(_ colors: SpendColors) -> some View {
         let palette = SpendPalette(style: colors, providers: ProviderID.allCases)
@@ -265,34 +288,76 @@ struct SettingsView: View {
         static let radius: CGFloat = 2.5
     }
 
-    // MARK: Chips
+    // MARK: Providers & Chips
 
-    /// Turns a provider's limits on or off; a tracked provider without any connected account says why.
-    private func trackChip(_ provider: ProviderID) -> some View {
+    /// Single horizontal bar of providers (`Claude | Codex | Antigravity`) separated by crisp vertical hairlines.
+    private var providerBar: some View {
+        let all = ProviderID.allCases
+        return HStack(spacing: 0) {
+            ForEach(all.indices, id: \.self) { index in
+                if index > 0 { SettingsVerticalDivider() }
+                providerCell(all[index])
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// One segment of the provider bar: toggles tracking on/off, showing account count or connection status.
+    private func providerCell(_ provider: ProviderID) -> some View {
         let settings = store.settings
         let on = settings.isEnabled(provider)
         let accounts = settings.accounts(for: provider)
         let states = accounts.map { store.state(forAccount: $0.id) }
         let anyConnected = states.contains { $0.snapshot != nil }
         let error = on && !anyConnected ? states.compactMap(\.error).first : nil
+
         return Button {
             settings.setEnabled(provider, !on)
             if !on { Task { await store.refresh() } }
         } label: {
             HStack(spacing: 5) {
-                ProviderLogo(provider: provider, size: 12).opacity(on ? 1 : 0.45)
-                Text(provider.displayName)
-                if accounts.count > 1 {
-                    Text("×\(accounts.count)").foregroundStyle(.tertiary)
+                ProviderLogo(provider: provider, size: 12).opacity(on ? 1 : 0.4)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(provider.displayName)
+                        .font(.system(size: 11.5, weight: on ? .medium : .regular))
+                        .foregroundStyle(on ? .primary : .tertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if let error {
+                        Text(error.isNotConnected ? "not signed in" : "unreachable")
+                            .font(.system(size: 9))
+                            .foregroundStyle(Theme.warning)
+                            .lineLimit(1)
+                    } else if accounts.count > 1 {
+                        Text("\(accounts.count) accounts")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 }
-                if let error {
-                    Text("· \(error.isNotConnected ? "not signed in" : "unreachable")").foregroundStyle(Theme.warning)
+                Spacer(minLength: 3)
+                if error != nil {
+                    Circle()
+                        .fill(Theme.warning)
+                        .frame(width: 5.5, height: 5.5)
+                } else if on {
+                    Circle()
+                        .fill(Theme.good)
+                        .frame(width: 5.5, height: 5.5)
+                } else {
+                    Circle()
+                        .strokeBorder(Theme.hair, lineWidth: 1)
+                        .frame(width: 5.5, height: 5.5)
                 }
             }
             .padding(.horizontal, 9)
-            .chip(selected: on)
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+            .background(on ? Theme.fill1 : .clear)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointingHand()
         .help(error.map { $0.isNotConnected ? provider.signInHint : $0.errorDescription ?? "" }
             ?? (on ? "Stop tracking \(provider.displayName)" : "Track \(provider.displayName) limits"))
         .accessibilityLabel("Track \(provider.displayName)")
@@ -300,23 +365,63 @@ struct SettingsView: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
+    /// Compact single-line row inside the left column of the asymmetric Spend card.
+    private func spendInlineRow<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 12.5))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            control()
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+    }
+
+    /// Vertical breakdown toggle column (`Models` / `Projects` / `Sources`) sitting beside the Spend controls.
+    private var listSidebar: some View {
+        let items = SpendBreakdown.allCases
+        return VStack(spacing: 0) {
+            ForEach(items.indices, id: \.self) { index in
+                if index > 0 { SettingsDivider(inset: 0) }
+                listSidebarCell(items[index])
+            }
+        }
+    }
+
     /// Offers or drops one of the lists under the spend chart; with all of them off the list goes.
-    private func listChip(_ list: SpendBreakdown) -> some View {
+    private func listSidebarCell(_ list: SpendBreakdown) -> some View {
         let settings = store.settings
         let on = settings.spendLists.contains(list)
         return Button {
             if on { settings.spendLists.remove(list) } else { settings.spendLists.insert(list) }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: list.symbol).font(.system(size: 10)).opacity(on ? 1 : 0.6)
+            HStack(spacing: 4) {
+                Image(systemName: list.symbol)
+                    .font(.system(size: 10))
+                    .foregroundStyle(on ? .primary : .tertiary)
+                    .frame(width: 12)
                 Text(list.label)
+                    .font(.system(size: 11.5, weight: on ? .medium : .regular))
+                    .foregroundStyle(on ? .primary : .tertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if on {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
-            .padding(.horizontal, 9)
-            .chip(selected: on)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(on ? Theme.fill1 : .clear)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pointingHand()
         .help(on ? "Hide the \(list.label.lowercased()) list under the spend chart" : "Show \(list.label.lowercased()) under the spend chart")
         .accessibilityLabel("\(list.label) list")
+        .accessibilityValue(on ? "On" : "Off")
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
@@ -345,31 +450,67 @@ struct SettingsView: View {
 /// A titled card of rows; areas of the app each get one.
 struct SettingsSection<Content: View>: View {
     let title: String
+    let trailingTitle: (label: String, width: CGFloat)?
     @ViewBuilder let content: () -> Content
 
-    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+    init(_ title: String, trailingTitle: (String, width: CGFloat)? = nil, @ViewBuilder content: @escaping () -> Content) {
         self.title = title
+        self.trailingTitle = trailingTitle.map { ($0.0, $0.width) }
         self.content = content
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.tertiary)
-                .padding(.leading, 12)
-                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 0) {
+                Text(title)
+                    .padding(.leading, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                if let trailingTitle {
+                    Text(trailingTitle.label)
+                        .padding(.leading, 8)
+                        .frame(width: trailingTitle.width, alignment: .leading)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.tertiary)
             VStack(spacing: 0) { content() }
                 .background(RoundedRectangle(cornerRadius: 10).fill(Theme.fill1))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.cardBorder, lineWidth: 0.5))
         }
     }
 }
 
 struct SettingsDivider: View {
+    var inset: CGFloat = 12
+
     var body: some View {
-        Rectangle().fill(Theme.hair).frame(height: 0.5).padding(.leading, 12)
+        Rectangle().fill(Theme.hair).frame(height: 0.5).padding(.leading, inset)
             .accessibilityHidden(true)
+    }
+}
+
+struct SettingsVerticalDivider: View {
+    var body: some View {
+        Rectangle().fill(Theme.hair).frame(width: 0.5)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Two equal-width cells sitting side by side separated by a vertical hairline divider.
+struct SettingsSplitRow<Leading: View, Trailing: View>: View {
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: 0) {
+            leading().frame(maxWidth: .infinity, alignment: .leading)
+            SettingsVerticalDivider()
+            trailing().frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -431,6 +572,7 @@ struct SettingsMenuPicker<Value: Hashable, Icon: View>: View {
             HStack(spacing: 5) {
                 icon(selection)
                 Text(selectedLabel)
+                    .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.secondary)
             }

@@ -52,12 +52,12 @@ import Testing
     }
 
     @Test func aWindowTheProviderDoesNotReportDropsItsRing() {
-        let muse = state(.muse, [window("weekly", 12)])
-        let icon = resolve(.classic(.muse), [.muse: muse])[0]
+        let codex = state(.codex, [window("weekly", 12)])
+        let icon = resolve(.classic(.codex), [.codex: codex])[0]
 
         #expect(icon.rings.map(\.source.window) == [.long], "no session ring left empty for good")
-        #expect(text(muse, .both) == "12%")
-        #expect(text(muse, .inner) == nil)
+        #expect(text(codex, .both) == "12%")
+        #expect(text(codex, .inner) == nil)
     }
 
     @Test func readingFromBeforeAResetShowsTheWindowEmpty() {
@@ -133,13 +133,13 @@ import Testing
     @Test func addingFillsTheIconFirstThenAddsIconsForProvidersNotShownUpToThree() {
         var layout = MenuBarLayout(icons: [MenuBarIcon(outer: RingSource(provider: .claude, window: .long), inner: nil, percent: .highest)])
 
-        #expect(layout.add(tracked: [.claude, .codex, .muse]) == 0)
+        #expect(layout.add(tracked: [.claude, .codex, .antigravity]) == 0)
         #expect(layout.icons[0].inner?.window == .session)
-        #expect(layout.add(tracked: [.claude, .codex, .muse]) == 1)
+        #expect(layout.add(tracked: [.claude, .codex, .antigravity]) == 1)
         #expect(layout.icons[1].outer.provider == .codex)
-        #expect(layout.add(tracked: [.claude, .codex, .muse]) == 2)
+        #expect(layout.add(tracked: [.claude, .codex, .antigravity]) == 2)
         #expect(!layout.canAdd)
-        #expect(layout.add(tracked: [.claude, .codex, .muse]) == nil)
+        #expect(layout.add(tracked: [.claude, .codex, .antigravity]) == nil)
     }
 
     @Test func removingTheOuterRingMovesTheInnerOneOut() {

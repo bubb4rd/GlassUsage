@@ -2,14 +2,13 @@ import Foundation
 
 /// Agent tools whose local session logs GlassUsage reads for token counts.
 nonisolated enum LocalSource: String, Codable, CaseIterable, Sendable {
-    case claudeCode, codexCLI, antigravity, museCode, omp
+    case claudeCode, codexCLI, antigravity, omp
 
     var displayName: String {
         switch self {
         case .claudeCode: "Claude Code"
         case .codexCLI: "Codex CLI"
         case .antigravity: "Antigravity"
-        case .museCode: "Muse Code"
         case .omp: "omp"
         }
     }
@@ -219,14 +218,21 @@ nonisolated struct ModelSpend: Identifiable, Equatable, Sendable {
     let displayName: String
     var tokens = TokenCounts()
     var cost: Double = 0
+    /// Distinct raw model ids combined into this canonical row, sorted for deterministic tooltips.
+    var variants: [String] = []
     var id: String { "\(provider.rawValue):\(model)" }
 
-    init(model: String, provider: ProviderID, tokens: TokenCounts = TokenCounts(), cost: Double = 0) {
+    var helpText: String {
+        variants.isEmpty ? model : variants.joined(separator: ", ")
+    }
+
+    init(model: String, provider: ProviderID, tokens: TokenCounts = TokenCounts(), cost: Double = 0, variants: [String] = []) {
         self.model = model
         self.provider = provider
         self.displayName = ModelNames.display(model)
         self.tokens = tokens
         self.cost = cost
+        self.variants = variants
     }
 }
 
@@ -310,6 +316,7 @@ nonisolated struct SpendSummary: Equatable, Sendable {
         let chartCount = max(range.dayCount, 7)
         var byDay: [Date: DaySpend] = [:]
         var models: [String: ModelSpend] = [:]
+        var modelVariants: [String: Set<String>] = [:]
         var projects: [String: ProjectSpend] = [:]
         var sources: [LocalSource: SourceSpend] = [:]
         var providers = Set<ProviderID>()
@@ -332,11 +339,13 @@ nonisolated struct SpendSummary: Equatable, Sendable {
                 for usage in day.byModel.values {
                     tokens += usage.tokens
                     if usage.unpricedTokens > 0 { hasUnpriced = true }
-                    let key = "\(report.provider.rawValue):\(usage.model)"
-                    var model = models[key] ?? ModelSpend(model: usage.model, provider: report.provider)
+                    let canonical = ModelNames.canonical(usage.model)
+                    let key = "\(report.provider.rawValue):\(canonical)"
+                    var model = models[key] ?? ModelSpend(model: canonical, provider: report.provider)
                     model.tokens += usage.tokens
                     model.cost += usage.cost
                     models[key] = model
+                    modelVariants[key, default: []].insert(usage.model)
                 }
                 for (path, usage) in day.byProject {
                     var project = projects[path] ?? ProjectSpend(path: path)
@@ -355,7 +364,11 @@ nonisolated struct SpendSummary: Equatable, Sendable {
         days = byDay.values.sorted { $0.day < $1.day }
         hasChartUsage = days.contains { $0.tokens > 0 }
         hasChartCost = days.contains { $0.cost > 0 }
-        self.models = models.values.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }
+        self.models = models.map { key, value in
+            var model = value
+            model.variants = (modelVariants[key] ?? []).sorted()
+            return model
+        }.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }
         self.sources = sources.values.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }
         let ranked = projects.values.sorted { Self.ranks($0.cost, $0.tokens, above: $1.cost, $1.tokens, by: unit) }
         let priced = leadsWithCost
@@ -418,34 +431,91 @@ nonisolated enum ProjectNames {
 }
 
 nonisolated enum ModelNames {
-    /// "claude-opus-5-5-20260101" → "Opus 5.5", "claude-3-5-sonnet" → "Sonnet 3.5",
-    /// "gpt-5.1-codex-max" → "GPT-5.1 Codex Max", "muse-spark-1.3-contributor" → "Muse Spark 1.3 Contributor".
-    static func display(_ model: String) -> String {
-        var id = model.lowercased()
+    /// Effort, reasoning, mode, and rollout suffixes that describe how a model was run rather than a
+    /// distinct model family or pricing tier. Kept distinct: `mini`, `nano`, `flash`, `lite`, `pro`,
+    /// `ultra`, `codex`, `contributor`, and codenames (`neon`, `hydrogen`, `argon`, `carbon`, `luna`, etc.).
+    private static let variantQualifiers: Set<String> = [
+        "minimal", "none", "low", "medium", "med", "high", "xhigh", "auto", "default",
+        "thinking", "nothinking", "reasoning", "fast", "slow",
+        "tiered", "trial", "preview", "latest", "exp", "experimental", "beta", "alpha", "rc",
+        "1m", "200k", "long",
+    ]
+
+    /// Normalizes a raw model id to its canonical base model so effort, mode, date, and context variants
+    /// (such as `gemini-4-neon-high`, `claude-opus-4-6-thinking`, `claude-opus-4-6[1m]`,
+    /// `claude-3-5-sonnet-20241022`) combine into one row.
+    static func canonical(_ model: String) -> String {
+        var id = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !id.isEmpty else { return model }
         if let slash = id.lastIndex(of: "/") { id = String(id[id.index(after: slash)...]) }
-        // Strip trailing context annotations such as `[1m]` and 8-digit release dates.
-        id = id.replacing(/\[[^\]]*\]$/, with: "")
-        id = id.replacing(/-\d{8}$/, with: "")
+
+        // Strip trailing context annotations `[1m]` and parenthesized qualifiers `(high)` / `(thinking)`.
+        while true {
+            let stripped = id
+                .replacing(/\s*\[[^\]]*\]$/, with: "")
+                .replacing(/\s*\([^)]*\)$/, with: "")
+            if stripped == id { break }
+            id = stripped
+        }
+        id = id.replacing(/\s+/, with: "-")
+
+        // Strip trailing release dates and effort/mode/rollout suffixes iteratively.
+        while true {
+            let before = id
+            id = id.replacing(/-\d{4}-\d{2}-\d{2}$/, with: "")
+            id = id.replacing(/-\d{8}$/, with: "")
+            if let match = id.firstMatch(of: /-(\d{2})-(\d{2})$/),
+               let month = Int(match.1), (1...12).contains(month),
+               let day = Int(match.2), (1...31).contains(day) {
+                id = String(id[..<match.range.lowerBound])
+            }
+            if id.hasSuffix("-extra-high") {
+                id = String(id.dropLast("-extra-high".count))
+            }
+            if id != before { continue }
+
+            guard let dash = id.lastIndex(of: "-") else { break }
+            let base = String(id[..<dash])
+            let suffix = String(id[id.index(after: dash)...])
+            guard !base.isEmpty else { break }
+            let isVariant = variantQualifiers.contains(suffix)
+                || (suffix == "max" && !base.hasSuffix("-codex"))
+                || (suffix == "n" && base.hasPrefix("gemini-") && base.contains("-"))
+            if isVariant {
+                let barePrefixes: Set<String> = ["claude", "gemini", "gpt"]
+                guard !barePrefixes.contains(base) else { break }
+                id = base
+                continue
+            }
+            break
+        }
+
+        // Normalize legacy Claude order (`claude-3-5-sonnet` → `claude-sonnet-3-5`) and dotted versions
+        // (`claude-opus-4.6` → `claude-opus-4-6`) so every variant of the same release shares one id.
+        if id.hasPrefix("claude-") {
+            let parts = id.dropFirst("claude-".count).replacing(".", with: "-").split(separator: "-")
+            let claudeFamilies: Set<Substring> = ["fable", "opus", "sonnet", "haiku"]
+            if let familyIndex = parts.firstIndex(where: { claudeFamilies.contains($0) }) {
+                let family = parts[familyIndex]
+                let rest = parts.enumerated().compactMap { $0.offset == familyIndex ? nil : $0.element }
+                id = (["claude", String(family)] + rest.map(String.init)).joined(separator: "-")
+            }
+        }
+
+        return id
+    }
+
+    /// "claude-opus-5-5-20260101" → "Opus 5.5", "claude-3-5-sonnet" → "Sonnet 3.5",
+    /// "gemini-4-neon-high" → "Gemini 4 Neon", "gpt-5.1-codex-max" → "GPT-5.1 Codex Max".
+    static func display(_ model: String) -> String {
+        let id = canonical(model)
 
         if id.hasPrefix("claude-") {
             let parts = id.dropFirst("claude-".count).split(separator: "-")
-            guard let first = parts.first else { return model }
-            let claudeFamilies: Set<Substring> = ["opus", "sonnet", "haiku"]
-            let family: Substring
-            let rest: [Substring]
-            if claudeFamilies.contains(first) {
-                family = first
-                rest = Array(parts.dropFirst())
-            } else if let familyIndex = parts.firstIndex(where: { claudeFamilies.contains($0) }) {
-                // Legacy naming: `claude-3-5-sonnet` → "Sonnet 3.5"
-                family = parts[familyIndex]
-                rest = parts.enumerated().compactMap { $0.offset == familyIndex ? nil : $0.element }
-            } else {
-                family = first
-                rest = Array(parts.dropFirst())
-            }
+            guard let family = parts.first else { return model }
+            let rest = Array(parts.dropFirst())
             let version = rest.filter { $0.allSatisfy(\.isNumber) }.joined(separator: ".")
-            let qualifiers = rest.filter { !$0.allSatisfy(\.isNumber) && $0 != "latest" }.map { $0.capitalized }
+            let qualifiers = rest.filter { !$0.allSatisfy(\.isNumber) }.map { $0.capitalized }
             var out = [family.capitalized]
             if !version.isEmpty { out.append(version) }
             out.append(contentsOf: qualifiers)
@@ -456,9 +526,9 @@ nonisolated enum ModelNames {
             guard let version = parts.first else { return model }
             return (["GPT-\(version)"] + parts.dropFirst().map { $0.capitalized }).joined(separator: " ")
         }
-        if id.hasPrefix("muse-") || id.hasPrefix("gemini-") {
+        if id.hasPrefix("gemini-") {
             return id.split(separator: "-").map { $0.first?.isNumber == true ? String($0) : $0.capitalized }.joined(separator: " ")
         }
-        return model
+        return id == model.lowercased() ? model : id
     }
 }

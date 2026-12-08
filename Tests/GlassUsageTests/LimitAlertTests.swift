@@ -49,15 +49,15 @@ import Testing
 
     @Test func windowWithoutResetTimeResetsWhenBackUnderTheLevel() {
         var pending: [String: LimitAlertRules.Pending] = [:]
-        func muse(_ percent: Double) -> ProviderSnapshot {
-            ProviderSnapshot(provider: .muse, plan: nil, windows: [
+        func codex(_ percent: Double) -> ProviderSnapshot {
+            ProviderSnapshot(provider: .codex, plan: nil, windows: [
                 UsageWindow(key: "weekly", title: "Weekly", percent: percent, resetsAt: nil, duration: 604_800),
             ], fetchedAt: now)
         }
-        #expect(LimitAlertRules.evaluate(muse(80), threshold: 75, now: now, pending: &pending).count == 1)
-        #expect(LimitAlertRules.evaluate(muse(78), threshold: 75, now: now, pending: &pending).isEmpty)
-        #expect(LimitAlertRules.evaluate(muse(5), threshold: 75, now: now, pending: &pending).map(\.title)
-                == ["Muse Code weekly limit reset"])
+        #expect(LimitAlertRules.evaluate(codex(80), threshold: 75, now: now, pending: &pending).count == 1)
+        #expect(LimitAlertRules.evaluate(codex(78), threshold: 75, now: now, pending: &pending).isEmpty)
+        #expect(LimitAlertRules.evaluate(codex(5), threshold: 75, now: now, pending: &pending).map(\.title)
+                == ["Codex weekly limit reset"])
     }
 
     @Test func providersKeepTheirOwnPendingWindows() {
